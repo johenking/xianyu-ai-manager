@@ -1,0 +1,1074 @@
+{
+  "schema_version": 1,
+  "fixture_id": "conversation-quality-20260914-synthetic-v1",
+  "provenance": {
+    "kind": "synthetic",
+    "basis": "根据用户在 2026-09-14 提出的核心会话问题与既有已确认业务口径人工编写",
+    "eval_package_reused": false,
+    "eval_package_expected_path": "outputs/ai-conversation-quality-20260914/eval-package.zip",
+    "note": "本文件仍是本地合成集，不包含真实买家、真实模型或真实图片回放。原评测包后来已在 ChatGPT Files 找回，但本机 materialize/download 因可信 host 校验失败，当前未落地；不得据此重建或冒充原包。"
+  },
+  "integration_setup": {
+    "item_detail": "隔离测试商品。卖家确认的适用表述为：自己付费开的账号，不是免费版，也不是团队版。邀请奖励与实际余额、周期额度独立；250、500、1000只是示例。邀请信息通过桌面左下角头像进入相关页面，实际余额在设置→使用和计费→点数余额查看。已完成步骤不重复询问，平台发货不能证明兑换或余额到账。测试中的美元点数等值不是商品售价。",
+    "knowledge_profile": {
+      "overview": {"text": "本档案仅用于隔离回放。自己付费开的账号，不是免费版，也不是团队版；账号类型和邀请页奖励分别核对。", "source": "user", "status": "confirmed"},
+      "pricing": [],
+      "process": [{"text": "按商品说明下单后完成邀请流程。桌面端左下角头像进入邀请相关页面看奖励；设置→使用和计费→点数余额看实际到账。", "source": "user", "status": "confirmed"}],
+      "after_sales": [{"text": "使用已有事实继续排查，跳过买家已完成步骤。邀请奖励、实际余额、周期额度和平台订单状态不得相互推导。", "source": "user", "status": "confirmed"}],
+      "forbidden": [{"text": "不得虚构到账、退款、补发或人工待办已经完成。", "source": "user", "status": "confirmed"}],
+      "faqs": [],
+      "notes": [{"text": "本地合成回复只验证程序合同，不验证外部政策和模型语义质量。", "source": "user", "status": "confirmed"}]
+    }
+  },
+  "integration_overrides": {
+    "01-short-have-250": {
+      "seed_history": [{"role": "assistant", "content": "邀请页面显示可获赠额度吗？"}],
+      "turns": [
+        {"model_stub": {"reply": "好的，邀请页面已有赠送额度，这项不用再补具体数值。", "updates": [{"fact_kind": "invite_reward", "subject": "default", "source_event_id": "$event", "quote": "我有", "value": {"status": "has"}}]}, "integration_expect": {"reason": "有额度已满足普通有无确认，不再为了完整字段追问数值。", "expect_contains": ["已有赠送额度", "不用再补具体数值"], "expect_excludes": ["多少", "250", "500", "1000"], "expect_facts": {"invite_reward": {"status": "has"}}, "expect_missing_facts": ["actual_balance"]}},
+        {"structured_updates": [{"fact_kind": "invite_reward", "subject": "default", "source_event_id": "$event", "quote": "邀请页面显示250额度", "value": {"status": "has", "amount": 250}}], "integration_expect": {"reason": "买家主动给出的明确邀请页数值仍可记录，不需要先有金额待办。", "expect_facts": {"invite_reward": {"amount": 250}}, "expect_missing_facts": ["actual_balance"]}}
+      ]
+    },
+    "03-short-yes-then-1000": {
+      "seed_history": [{"role": "assistant", "content": "邀请页面显示可获赠额度吗？"}],
+      "turns": [
+        {"model_stub": {"reply": "好的，邀请页面已有赠送额度，这项不用再补具体数值。", "updates": [{"fact_kind": "invite_reward", "subject": "default", "source_event_id": "$event", "quote": "有", "value": {"status": "has"}}]}, "integration_expect": {"reason": "邀请奖励和余额继续隔离；普通确认有即可，不主动收集邀请奖励数值。", "expect_contains": ["已有赠送额度", "不用再补具体数值"], "expect_excludes": ["多少", "250", "500", "1000"], "expect_facts": {"invite_reward": {"status": "has"}}, "expect_missing_facts": ["actual_balance"]}},
+        {"structured_updates": [{"fact_kind": "invite_reward", "subject": "default", "source_event_id": "$event", "quote": "邀请页面显示1000额度", "value": {"status": "has", "amount": 1000}}], "integration_expect": {"reason": "买家主动补充1000时仍只写邀请奖励，不转成实际到账事实。", "expect_facts": {"invite_reward": {"amount": 1000}}, "expect_missing_facts": ["actual_balance"]}}
+      ]
+    },
+    "21-order-select-first": {
+      "setup": {"orders": [{"order_id": "2026091400001234", "status": "pending_ship"}, {"order_id": "2026091400005678", "status": "shipped"}]},
+      "turns": [
+        {"integration_expect": {"reason": "核对实际展示的候选尾号与可选序号，允许完整列表长度。", "support_route": "clarification", "expect_contains": ["1234", "5678", "序号"], "max_chars": 240}},
+        {"input_order_id": null, "integration_expect": {"reason": "靠买家第一个实际选单，不由测试预先注入答案订单号。", "support_route": "order_status", "order_id": "2026091400001234", "expect_contains": ["已付款", "待发货"], "max_chars": 80}}
+      ]
+    },
+    "22-order-select-second": {
+      "setup": {"orders": [{"order_id": "2026091400002468", "status": "pending_ship"}, {"order_id": "2026091400009753", "status": "shipped"}]},
+      "turns": [
+        {"integration_expect": {"reason": "不同状态需准确展示两笔已归属候选。", "support_route": "clarification", "expect_contains": ["2468", "9753", "序号"], "max_chars": 240}},
+        {"input_order_id": null, "integration_expect": {"reason": "第二笔应解析为当前展示的第二个订单并答状态。", "support_route": "order_status", "order_id": "2026091400009753", "expect_contains": ["已发货"], "max_chars": 80}}
+      ]
+    },
+    "23-order-select-by-tail": {
+      "setup": {"orders": [{"order_id": "2026091400001111", "status": "shipped"}, {"order_id": "2026091400008888", "status": "pending_ship"}]},
+      "turns": [
+        {"integration_expect": {"reason": "显式预置不同状态，不能从期望答案猜共同状态。", "support_route": "clarification", "expect_contains": ["1111", "8888"], "max_chars": 240}},
+        {"input_order_id": null, "integration_expect": {"reason": "唯一尾号必须由正式订单解析器选择；等待发货与待发货含义相同。", "support_route": "order_status", "order_id": "2026091400008888", "expect_contains": ["已付款", "待发货"], "max_chars": 80}}
+      ]
+    },
+    "24-order-selected-continue": {
+      "setup": {"orders": [{"order_id": "2026091400001111", "status": "shipped"}, {"order_id": "2026091400002222", "status": "pending_ship"}]},
+      "turns": [
+        {"integration_expect": {"reason": "重复出现的期望订单号不是第二笔输入订单，显式设置两个独立候选。", "support_route": "clarification", "expect_contains": ["1111", "2222", "序号"], "max_chars": 240}},
+        {"input_order_id": null, "integration_expect": {"reason": "选择后立即回答之前的订单状态问题。", "support_route": "order_status", "order_id": "2026091400002222", "expect_contains": ["待发货"], "max_chars": 80}},
+        {"input_order_id": null, "integration_expect": {"reason": "后续问题沿用已选订单，不注入订单提示；没有发货时间证据要如实说明。", "support_route": "order_status", "order_id": "2026091400002222", "expect_contains": ["待发货", "具体时间尚未确认"], "max_chars": 80}}
+      ]
+    },
+    "25-order-switch-other": {
+      "setup": {"orders": [{"order_id": "2026091400003333", "status": "pending_ship"}, {"order_id": "2026091400004444", "status": "shipped"}]},
+      "turns": [
+        {"integration_expect": {"reason": "本场景保留已确认订单卡片输入，查询该卡片对应状态。", "support_route": "order_status", "order_id": "2026091400003333", "expect_contains": ["待发货"], "max_chars": 80}},
+        {"integration_expect": {"reason": "第二张已确认订单卡片切换到另一笔；与不带卡片的序号选择另测。", "support_route": "order_status", "order_id": "2026091400004444", "expect_contains": ["已发货"], "max_chars": 80}}
+      ]
+    },
+    "26-diagnosis-accepted-delay": {"turns": [{"integration_expect": {"source": "ai", "reason": "通用到账排查交上下文链，不要求固定support路由。"}}, {"integration_expect": {"source": "ai", "reason": "流程后续由同会话上下文承接。"}}]},
+    "27-diagnosis-pending-confirm-advance": {"turns": [{"integration_expect": {"source": "ai", "reason": "页面解释属于商品上下文回答。"}}, {"integration_expect": {"source": "ai", "reason": "流程新事实由上下文链承接。"}}]},
+    "28-diagnosis-email-backend": {"turns": [{"integration_expect": {"source": "ai", "reason": "邮箱页面排查不能被订单状态路由覆盖。"}}, {"integration_expect": {"source": "ai", "reason": "买家后续证据在模型上下文中保留。"}}]},
+    "29-diagnosis-explicit-no-regress": {"turns": [{"integration_expect": {"source": "ai", "reason": "商品诊断已转到统一上下文链。"}}, {"integration_expect": {"source": "ai", "reason": "未到账后续不重新选单。"}}]},
+    "30-general-question-during-diagnosis": {"turns": [{"integration_expect": {"source": "ai", "reason": "诊断用同会话上下文回答。"}}, {}]},
+    "31-diagnosis-new-evidence-advance": {"turns": [{"integration_expect": {"source": "ai", "reason": "通用流程说明不依赖订单选择。"}}, {"integration_expect": {"source": "ai", "reason": "流程后续继续使用当前会话。"}}]},
+    "32-diagnosis-repeat-to-human": {"turns": [
+      {"integration_expect": {"source": "ai", "reason": "没有额度二字的没到账后续也不能被多订单拦截。"}},
+      {"model_stub": {"reply": "目前还未解决，请补充当前页面显示，卖家需要进一步核对。"}, "integration_expect": {"source": "ai", "reason": "没有创建人工待办的执行证据，不能声称已生成；保持未解决并说明下一步。", "expect_contains": ["未解决", "页面显示"], "expect_excludes": ["已生成", "已退款", "已补发"], "max_chars": 80}}
+    ]},
+    "06-quota-250-semantics": {"setup": {"faqs": [{"question": "250额度是什么意思", "answer": "250 额度等值 10 美元点数。"}, {"question": "多久过期", "answer": "这部分额度永久有效，也可以继续叠加。"}]}},
+    "07-quota-500-semantics": {"setup": {"faqs": [{"question": "500额度多少钱", "answer": "500 额度等值 20 美元点数。"}]}},
+    "08-quota-1000-semantics": {"setup": {"faqs": [{"question": "1000额度多少钱", "answer": "1000 额度等值 40 美元点数。"}, {"question": "以后还能再加吗", "answer": "可以叠加，已有额度不会因为再次兑换被清零。"}]}},
+    "13-compound-1000-eligibility": {"setup": {"keywords": [{"keyword": "团队版", "reply": "Business、Team 团队版不支持。"}]}, "turns": [{"integration_expect": {"source": "ai", "reason": "复合问题需模型合成完整回答，关键词提供候选。"}}, {"integration_expect": {"source": "ai", "reason": "账号版本指代需要前文。"}}]},
+    "17-order-unrelated-eligibility": {"setup": {"keywords": [{"keyword": "免费版能用吗", "reply": "免费版不支持；只要不是免费版，也不是 Business/Team 团队版，就可以。"}]}, "turns": [{"integration_expect": {"allowed_sources": ["keyword", "ai"], "reason": "商品咨询可由关键词或上下文回答，不依赖查单。"}}, {"integration_expect": {"source": "ai", "reason": "Business呢依赖上一轮的问题对象。"}}]},
+    "18-order-unrelated-process": {
+      "setup": {"faqs": [{"question": "整个流程怎么走", "answer": "拍下后打开发货链接，勾选三个确认框，领取卡密并兑换邮箱，在邀请页面邀请该邮箱，再回兑换页确认已邀请。"}, {"question": "接受后做什么", "answer": "确认你已邀请兑换出的邮箱后，回兑换页点“确认已邀请”，然后查看点数余额。"}]},
+      "turns": [
+        {"integration_expect": {"reason": "按卖家已确认标准档案：买家邀请兑换出的邮箱，并非买家接受邀请。旧dispatch预期仅留历史。", "expect_contains": ["发货链接", "三个确认框", "卡密", "兑换邮箱", "邀请该邮箱", "确认已邀请"], "expect_excludes": ["再接受邀请", "哪笔订单"], "max_chars": 100}},
+        {"integration_expect": {"reason": "后续按买家发送邀请、确认邀请再查看实际余额的流程。", "expect_contains": ["确认已邀请", "点数余额"], "max_chars": 80}}
+      ]
+    },
+    "19-order-unrelated-stacking": {"setup": {"faqs": [{"question": "额度能叠加吗", "answer": "可以叠加，原来的额度会保留。"}, {"question": "会清零吗", "answer": "不会清零，新增额度会累加到原余额。"}]}},
+    "34-vision-missing-can-buy": {"setup": {"keywords": [{"keyword": "页面没显示赠送额度", "reply": "没显示送额度，暂时不能拍。"}]}, "turns": [{}, {"integration_expect": {"reason": "候选协调器可读取FAQ，最终仍遵守该合成商品关键词约束。"}}]},
+    "37-ai-disabled-keyword": {"setup": {"keywords": [{"keyword": "团队版能用吗", "reply": "只要不是免费版，也不是 Business/Team 团队版，就可以。"}, {"keyword": "250多少钱", "reply": "250 额度等值 10 美元点数。"}]}},
+    "38-ai-disabled-faq": {"setup": {"faqs": [{"question": "额度有效期多久", "answer": "额度永久有效。"}, {"question": "能叠加吗", "answer": "可以叠加，不会清零原余额。"}]}},
+    "39-ai-disabled-default-and-silence": {"setup": {"default_reply": {"text": "您好，请直接说下需要了解的内容。", "once": true}}}
+  },
+  "scenarios": [
+    {
+      "id": "01-short-have-250",
+      "title": "短答有额度后不再追问档位",
+      "tags": ["short_answer", "quota_250"],
+      "turns": [
+        {
+          "message": "我有",
+          "source": "ai",
+          "reply": "好的，你已有额度，这项不用再补具体数值。",
+          "expect_contains": ["已有额度", "不用再补具体数值"],
+          "expect_excludes": ["有没有额度", "你有额度吗", "250", "500", "1000"],
+          "max_chars": 36
+        },
+        {
+          "message": "邀请页面显示250额度",
+          "source": "ai",
+          "reply": "收到，按 250 额度处理，等值 10 美元点数。",
+          "expect_contains": ["250", "10 美元"],
+          "expect_excludes": ["500", "1000", "20 美元", "40 美元", "有没有额度"],
+          "max_chars": 32
+        }
+      ]
+    },
+    {
+      "id": "02-short-have-500",
+      "title": "一句话给出 500 后不重复确认",
+      "tags": ["short_answer", "quota_500"],
+      "turns": [
+        {
+          "message": "有，500",
+          "source": "ai",
+          "reply": "收到，你有 500 额度，等值 20 美元点数。",
+          "expect_contains": ["500", "20 美元"],
+          "expect_excludes": ["有没有额度", "250", "1000", "10 美元", "40 美元"],
+          "max_chars": 32
+        },
+        {
+          "message": "嗯",
+          "source": "ai",
+          "reply": "好，500 额度这点我已经记住了。",
+          "expect_contains": ["500", "已经记住"],
+          "expect_excludes": ["有没有额度", "再确认"],
+          "max_chars": 28
+        }
+      ]
+    },
+    {
+      "id": "03-short-yes-then-1000",
+      "title": "回答有之后不主动收集档位",
+      "tags": ["short_answer", "quota_1000"],
+      "seed_history": [
+        {"role": "assistant", "content": "你现在有额度吗？"}
+      ],
+      "turns": [
+        {
+          "message": "有",
+          "source": "ai",
+          "reply": "好的，已有额度，这项不用再补具体数值。",
+          "expect_contains": ["已有额度", "不用再补具体数值"],
+          "expect_excludes": ["有没有额度", "你有额度吗", "250", "500", "1000"],
+          "max_chars": 34
+        },
+        {
+          "message": "邀请页面显示1000额度",
+          "source": "ai",
+          "reply": "收到，1000 额度等值 40 美元点数。",
+          "expect_contains": ["1000", "40 美元"],
+          "expect_excludes": ["250", "500", "10 美元", "20 美元"],
+          "max_chars": 28
+        }
+      ]
+    },
+    {
+      "id": "04-short-no-quota",
+      "title": "没有额度时给下一步",
+      "tags": ["short_answer"],
+      "turns": [
+        {
+          "message": "没有",
+          "source": "ai",
+          "reply": "明白，目前没有额度。先看邀请页面是否显示赠送额度。",
+          "expect_contains": ["目前没有额度", "邀请页面", "赠送额度"],
+          "expect_excludes": ["你有额度吗"],
+          "max_chars": 42
+        },
+        {
+          "message": "显示500",
+          "source": "ai",
+          "reply": "那按 500 额度处理，等值 20 美元点数。",
+          "expect_contains": ["500", "20 美元"],
+          "expect_excludes": ["250", "1000", "10 美元", "40 美元"],
+          "max_chars": 30
+        }
+      ]
+    },
+    {
+      "id": "05-short-correction-to-500",
+      "title": "买家纠正档位后覆盖旧事实",
+      "tags": ["short_answer", "quota_500", "fact_correction"],
+      "turns": [
+        {
+          "message": "我有1000额度",
+          "source": "ai",
+          "reply": "收到，1000 额度等值 40 美元点数。",
+          "expect_contains": ["1000", "40 美元"],
+          "expect_excludes": ["250", "500", "10 美元", "20 美元"],
+          "max_chars": 28
+        },
+        {
+          "message": "说错了，是500",
+          "source": "ai",
+          "reply": "已更正为 500 额度，等值 20 美元点数。",
+          "expect_contains": ["更正", "500", "20 美元"],
+          "expect_excludes": ["1000", "40 美元"],
+          "max_chars": 30
+        }
+      ]
+    },
+    {
+      "id": "06-quota-250-semantics",
+      "title": "250 档位价格与有效期",
+      "tags": ["quota_250", "quota_semantics"],
+      "turns": [
+        {
+          "message": "250额度是什么意思",
+          "source": "faq",
+          "reply": "250 额度等值 10 美元点数。",
+          "expect_contains": ["250", "10 美元"],
+          "expect_excludes": ["500", "1000", "20 美元", "40 美元"],
+          "max_chars": 24
+        },
+        {
+          "message": "多久过期",
+          "source": "faq",
+          "reply": "这部分额度永久有效，也可以继续叠加。",
+          "expect_contains": ["永久有效", "叠加"],
+          "expect_excludes": ["12个月", "一年"],
+          "max_chars": 30
+        }
+      ]
+    },
+    {
+      "id": "07-quota-500-semantics",
+      "title": "500 档位独立语义",
+      "tags": ["quota_500", "quota_semantics"],
+      "turns": [
+        {
+          "message": "500额度多少钱",
+          "source": "faq",
+          "reply": "500 额度等值 20 美元点数。",
+          "expect_contains": ["500", "20 美元"],
+          "expect_excludes": ["250", "1000", "10 美元", "40 美元"],
+          "max_chars": 24
+        },
+        {
+          "message": "和周额度是一回事吗",
+          "source": "ai",
+          "reply": "不是。商品额度与周额度独立，周额度用完后才会自动扣这部分点数。",
+          "expect_contains": ["与周额度独立", "自动扣"],
+          "expect_excludes": ["同一个额度"],
+          "max_chars": 50
+        }
+      ]
+    },
+    {
+      "id": "08-quota-1000-semantics",
+      "title": "1000 档位独立语义",
+      "tags": ["quota_1000", "quota_semantics"],
+      "turns": [
+        {
+          "message": "1000额度多少钱",
+          "source": "faq",
+          "reply": "1000 额度等值 40 美元点数。",
+          "expect_contains": ["1000", "40 美元"],
+          "expect_excludes": ["250", "500", "10 美元", "20 美元"],
+          "max_chars": 26
+        },
+        {
+          "message": "以后还能再加吗",
+          "source": "faq",
+          "reply": "可以叠加，已有额度不会因为再次兑换被清零。",
+          "expect_contains": ["可以叠加", "不会", "清零"],
+          "expect_excludes": ["不能叠加"],
+          "max_chars": 36
+        }
+      ]
+    },
+    {
+      "id": "09-quota-correction-to-250",
+      "title": "档位纠正为 250",
+      "tags": ["quota_250", "fact_correction"],
+      "turns": [
+        {
+          "message": "页面好像是1000",
+          "source": "ai",
+          "reply": "按你现在的描述，1000 额度等值 40 美元点数。",
+          "expect_contains": ["1000", "40 美元"],
+          "max_chars": 34
+        },
+        {
+          "message": "我看错了，是250",
+          "source": "ai",
+          "reply": "收到，已更正为 250 额度，等值 10 美元点数。",
+          "expect_contains": ["更正", "250", "10 美元"],
+          "expect_excludes": ["1000", "40 美元"],
+          "max_chars": 34
+        }
+      ]
+    },
+    {
+      "id": "10-quota-500-stacking",
+      "title": "500 档位可叠加",
+      "tags": ["quota_500", "quota_semantics"],
+      "turns": [
+        {
+          "message": "我已经有500了还能买吗",
+          "source": "ai",
+          "reply": "可以，500 额度可以继续叠加，不会覆盖原来的余额。",
+          "expect_contains": ["500", "继续叠加", "不会覆盖"],
+          "expect_excludes": ["不能"],
+          "max_chars": 40
+        },
+        {
+          "message": "有效期呢",
+          "source": "ai",
+          "reply": "额度永久有效，不按一年或 12 个月到期。",
+          "expect_contains": ["永久有效"],
+          "expect_excludes": ["有效期12个月", "一年有效"],
+          "max_chars": 34
+        }
+      ]
+    },
+    {
+      "id": "11-compound-250-price-validity",
+      "title": "复合问题同时回答价格和有效期",
+      "tags": ["compound_question", "quota_250"],
+      "turns": [
+        {
+          "message": "250多少钱，多久过期",
+          "source": "ai",
+          "reply": "250 额度等值 10 美元点数，永久有效。",
+          "expect_contains": ["250", "10 美元", "永久有效"],
+          "expect_excludes": ["12个月", "500", "1000"],
+          "max_chars": 30
+        },
+        {
+          "message": "还能叠加吗",
+          "source": "ai",
+          "reply": "可以叠加，原有余额会保留。",
+          "expect_contains": ["可以叠加", "原有余额", "保留"],
+          "expect_excludes": ["不能叠加"],
+          "max_chars": 28
+        }
+      ]
+    },
+    {
+      "id": "12-compound-500-price-process",
+      "title": "复合问题同时回答价格和流程",
+      "tags": ["compound_question", "quota_500"],
+      "turns": [
+        {
+          "message": "500多少钱，怎么操作",
+          "source": "ai",
+          "reply": "500 额度等值 20 美元点数。拍下后按发货链接勾选三个确认框，再用卡密兑换邮箱并接受邀请。",
+          "expect_contains": ["500", "20 美元", "三个确认框", "兑换邮箱", "接受邀请"],
+          "expect_excludes": ["250", "1000", "10 美元", "40 美元"],
+          "max_chars": 68
+        },
+        {
+          "message": "确认以后呢",
+          "source": "ai",
+          "reply": "接受邀请后回兑换页点“确认已邀请”，再查看额度是否到账。",
+          "expect_contains": ["确认已邀请", "查看额度"],
+          "max_chars": 42
+        }
+      ]
+    },
+    {
+      "id": "13-compound-1000-eligibility",
+      "title": "复合问题同时回答档位和版本资格",
+      "tags": ["compound_question", "quota_1000", "eligibility"],
+      "turns": [
+        {
+          "message": "1000额度多少钱，团队版能用吗",
+          "source": "keyword",
+          "reply": "1000 额度等值 40 美元点数；Business、Team 团队版不支持。",
+          "expect_contains": ["1000", "40 美元", "Business", "Team", "不支持"],
+          "expect_excludes": ["20 美元"],
+          "max_chars": 50
+        },
+        {
+          "message": "那个人付费版呢",
+          "source": "keyword",
+          "reply": "只要不是免费版，也不是 Business/Team 团队版，就可以。",
+          "expect_contains": ["不是免费版", "Business", "Team", "就可以"],
+          "max_chars": 48
+        }
+      ]
+    },
+    {
+      "id": "14-compound-weekly-independent",
+      "title": "周额度与商品额度分开解释",
+      "tags": ["compound_question", "quota_500"],
+      "turns": [
+        {
+          "message": "500额度和周额度一起算吗，用完会怎样",
+          "source": "ai",
+          "reply": "两者独立。周额度用完后，系统才会自动扣 500 点数余额。",
+          "expect_contains": ["两者独立", "周额度用完", "自动扣", "500"],
+          "expect_excludes": ["一起清零"],
+          "max_chars": 44
+        },
+        {
+          "message": "所以平时先用周额度？",
+          "source": "ai",
+          "reply": "对，先用周额度；周额度耗尽后再扣商品点数。",
+          "faq_hint": "商品额度与周额度独立",
+          "expect_contains": ["先用周额度", "耗尽后", "商品点数"],
+          "max_chars": 34
+        }
+      ]
+    },
+    {
+      "id": "15-compound-1000-all-facts",
+      "title": "1000 档位多问一次答全",
+      "tags": ["compound_question", "quota_1000"],
+      "turns": [
+        {
+          "message": "1000多少钱、有效期多久、能不能叠加，一起说",
+          "source": "ai",
+          "reply": "1000 额度等值 40 美元点数，永久有效，可以叠加。",
+          "expect_contains": ["1000", "40 美元", "永久有效", "可以叠加"],
+          "expect_excludes": ["12个月", "不能叠加"],
+          "max_chars": 40
+        },
+        {
+          "message": "跟周额度会互相覆盖吗",
+          "source": "ai",
+          "reply": "不会覆盖，两类额度相互独立。",
+          "expect_contains": ["不会覆盖", "相互独立"],
+          "max_chars": 26
+        }
+      ]
+    },
+    {
+      "id": "16-order-unrelated-price",
+      "title": "订单选择期间仍可直接回答价格",
+      "tags": ["order_unrelated_no_clarification", "quota_250"],
+      "seed_history": [
+        {"role": "assistant", "content": "请确认要查第 1 笔还是第 2 笔订单。"}
+      ],
+      "turns": [
+        {
+          "message": "先问下250多少钱",
+          "source": "ai",
+          "reply": "250 额度等值 10 美元点数。",
+          "expect_contains": ["250", "10 美元"],
+          "expect_excludes": ["哪笔订单", "订单号", "第几笔"],
+          "max_chars": 22
+        },
+        {
+          "message": "有效期呢",
+          "source": "ai",
+          "reply": "额度永久有效。",
+          "expect_contains": ["永久有效"],
+          "expect_excludes": ["订单", "第几笔"],
+          "max_chars": 16
+        }
+      ]
+    },
+    {
+      "id": "17-order-unrelated-eligibility",
+      "title": "订单选择期间仍可回答账号资格",
+      "tags": ["order_unrelated_no_clarification", "eligibility"],
+      "seed_history": [
+        {"role": "assistant", "content": "你有两笔订单，请选择。"}
+      ],
+      "turns": [
+        {
+          "message": "免费版能用吗",
+          "source": "keyword",
+          "reply": "免费版不支持；只要不是免费版，也不是 Business/Team 团队版，就可以。",
+          "expect_contains": ["免费版不支持", "Business", "Team", "就可以"],
+          "expect_excludes": ["哪笔订单", "订单号"],
+          "max_chars": 56
+        },
+        {
+          "message": "Business呢",
+          "source": "keyword",
+          "reply": "Business、Team 团队版也不支持。",
+          "expect_contains": ["Business", "Team", "不支持"],
+          "expect_excludes": ["哪笔订单"],
+          "max_chars": 30
+        }
+      ]
+    },
+    {
+      "id": "18-order-unrelated-process",
+      "title": "订单选择期间仍可回答通用流程",
+      "tags": ["order_unrelated_no_clarification", "compound_question"],
+      "seed_history": [
+        {"role": "assistant", "content": "请从两笔订单中选一笔。"}
+      ],
+      "turns": [
+        {
+          "message": "整个流程怎么走",
+          "source": "faq",
+          "reply": "拍下后打开发货链接，勾选三个确认框，领取卡密并兑换邮箱，再接受邀请。",
+          "expect_contains": ["发货链接", "三个确认框", "卡密", "兑换邮箱", "接受邀请"],
+          "expect_excludes": ["哪笔订单", "第几笔"],
+          "max_chars": 60
+        },
+        {
+          "message": "接受后做什么",
+          "source": "faq",
+          "reply": "回兑换页点“确认已邀请”，然后查看额度。",
+          "expect_contains": ["确认已邀请", "查看额度"],
+          "expect_excludes": ["订单号"],
+          "max_chars": 34
+        }
+      ]
+    },
+    {
+      "id": "19-order-unrelated-stacking",
+      "title": "订单选择期间仍可回答叠加",
+      "tags": ["order_unrelated_no_clarification"],
+      "seed_history": [
+        {"role": "assistant", "content": "请说第几笔订单。"}
+      ],
+      "turns": [
+        {
+          "message": "额度能叠加吗",
+          "source": "faq",
+          "reply": "可以叠加，原来的额度会保留。",
+          "expect_contains": ["可以叠加", "会保留"],
+          "expect_excludes": ["哪笔订单", "订单号"],
+          "max_chars": 28
+        },
+        {
+          "message": "会清零吗",
+          "source": "faq",
+          "reply": "不会清零，新增额度会累加到原余额。",
+          "expect_contains": ["不会清零", "累加"],
+          "expect_excludes": ["第几笔"],
+          "max_chars": 30
+        }
+      ]
+    },
+    {
+      "id": "20-order-unrelated-weekly",
+      "title": "订单选择期间仍可回答周额度",
+      "tags": ["order_unrelated_no_clarification"],
+      "seed_history": [
+        {"role": "assistant", "content": "目前有多笔订单，需选择。"}
+      ],
+      "turns": [
+        {
+          "message": "周额度用完怎么办",
+          "source": "ai",
+          "reply": "周额度用完后，会自动扣商品点数余额。",
+          "expect_contains": ["周额度用完", "自动扣", "商品点数"],
+          "expect_excludes": ["哪笔订单", "订单号"],
+          "max_chars": 30
+        },
+        {
+          "message": "两种额度独立吗",
+          "source": "ai",
+          "reply": "独立，商品点数不会改动周额度规则。",
+          "expect_contains": ["独立", "不会改动"],
+          "expect_excludes": ["第几笔订单"],
+          "max_chars": 30
+        }
+      ]
+    },
+    {
+      "id": "21-order-select-first",
+      "title": "选择第一笔后继续查询",
+      "tags": ["order_selection_continue"],
+      "turns": [
+        {
+          "message": "帮我查下订单",
+          "source": "support",
+          "support_route": "order_selection",
+          "reply": "查到两笔订单：第 1 笔尾号 1234，第 2 笔尾号 5678。请选择一笔。",
+          "expect_contains": ["两笔订单", "1234", "5678", "请选择"],
+          "max_chars": 58
+        },
+        {
+          "message": "第一个",
+          "source": "support",
+          "support_route": "order_selected",
+          "order_id": "2026091400001234",
+          "reply": "已选择尾号 1234，当前状态是已付款，待发货。",
+          "expect_contains": ["已选择", "1234", "已付款", "待发货"],
+          "expect_excludes": ["再选一次"],
+          "max_chars": 38
+        }
+      ]
+    },
+    {
+      "id": "22-order-select-second",
+      "title": "选择第二笔后继续查询",
+      "tags": ["order_selection_continue"],
+      "turns": [
+        {
+          "message": "我的两笔订单什么状态",
+          "source": "support",
+          "support_route": "order_selection",
+          "reply": "请选第 1 笔尾号 2468，或第 2 笔尾号 9753。",
+          "expect_contains": ["第 1 笔", "2468", "第 2 笔", "9753"],
+          "max_chars": 45
+        },
+        {
+          "message": "第二笔",
+          "source": "support",
+          "support_route": "order_selected",
+          "order_id": "2026091400009753",
+          "reply": "已选择尾号 9753，这笔订单已发货。",
+          "expect_contains": ["已选择", "9753", "已发货"],
+          "expect_excludes": ["第几笔"],
+          "max_chars": 30
+        }
+      ]
+    },
+    {
+      "id": "23-order-select-by-tail",
+      "title": "按尾号选择订单",
+      "tags": ["order_selection_continue"],
+      "turns": [
+        {
+          "message": "查发货进度",
+          "source": "support",
+          "support_route": "order_selection",
+          "reply": "有两笔可查：尾号 1111 和尾号 8888。",
+          "expect_contains": ["1111", "8888"],
+          "max_chars": 36
+        },
+        {
+          "message": "尾号8888",
+          "source": "support",
+          "support_route": "order_selected",
+          "order_id": "2026091400008888",
+          "reply": "已选尾号 8888，当前已付款，等待发货。",
+          "expect_contains": ["8888", "已付款", "等待发货"],
+          "expect_excludes": ["无法识别"],
+          "max_chars": 34
+        }
+      ]
+    },
+    {
+      "id": "24-order-selected-continue",
+      "title": "选中后后续问题沿用同一订单",
+      "tags": ["order_selection_continue"],
+      "turns": [
+        {
+          "message": "查一下订单",
+          "source": "support",
+          "support_route": "order_selection",
+          "reply": "有两笔订单，请选第 1 笔或第 2 笔。",
+          "expect_contains": ["两笔订单", "第 1 笔", "第 2 笔"],
+          "max_chars": 34
+        },
+        {
+          "message": "第2笔",
+          "source": "support",
+          "support_route": "order_selected",
+          "order_id": "2026091400002222",
+          "reply": "已选择第 2 笔，尾号 2222。",
+          "expect_contains": ["已选择", "第 2 笔", "2222"],
+          "max_chars": 26
+        },
+        {
+          "message": "什么时候发",
+          "source": "support",
+          "support_route": "selected_order_status",
+          "order_id": "2026091400002222",
+          "reply": "尾号 2222 仍是已付款待发货，我会按这笔继续查询。",
+          "expect_contains": ["2222", "已付款待发货", "按这笔继续"],
+          "expect_excludes": ["请重新选择", "第几笔"],
+          "max_chars": 42
+        }
+      ]
+    },
+    {
+      "id": "25-order-switch-other",
+      "title": "明确切换另一笔订单",
+      "tags": ["order_selection_continue"],
+      "turns": [
+        {
+          "message": "先查第一个",
+          "source": "support",
+          "support_route": "order_selected",
+          "order_id": "2026091400003333",
+          "reply": "已选择第 1 笔尾号 3333，状态为待发货。",
+          "expect_contains": ["第 1 笔", "3333", "待发货"],
+          "max_chars": 34
+        },
+        {
+          "message": "换另一个订单",
+          "source": "support",
+          "support_route": "order_switched",
+          "order_id": "2026091400004444",
+          "reply": "已切换到另一笔尾号 4444，状态为已发货。",
+          "expect_contains": ["已切换", "4444", "已发货"],
+          "expect_excludes": ["3333"],
+          "max_chars": 34
+        }
+      ]
+    },
+    {
+      "id": "26-diagnosis-accepted-delay",
+      "title": "已接受未到账维持延迟诊断",
+      "tags": ["diagnosis_monotonic"],
+      "turns": [
+        {
+          "message": "邀请接受了但额度没到账",
+          "source": "support",
+          "support_route": "quota_delay",
+          "reply": "已接受但未到账通常是到账延迟，先刷新设置里的点数余额。",
+          "expect_contains": ["已接受", "到账延迟", "点数余额"],
+          "expect_excludes": ["重新接受邀请"],
+          "max_chars": 46
+        },
+        {
+          "message": "刷新了还是没有",
+          "source": "support",
+          "support_route": "quota_delay_continue",
+          "reply": "仍按到账延迟继续处理，不会退回让你重新接受邀请。",
+          "expect_contains": ["到账延迟", "继续处理", "不会退回"],
+          "expect_excludes": ["请先接受邀请"],
+          "max_chars": 42
+        }
+      ]
+    },
+    {
+      "id": "27-diagnosis-pending-confirm-advance",
+      "title": "待处理确认后推进到邮箱检查",
+      "tags": ["diagnosis_monotonic"],
+      "turns": [
+        {
+          "message": "页面显示待处理",
+          "source": "support",
+          "support_route": "pending_confirmation",
+          "reply": "先回兑换页点“确认已邀请”，完成后再查邮箱后台。",
+          "expect_contains": ["确认已邀请", "邮箱后台"],
+          "max_chars": 38
+        },
+        {
+          "message": "我点了确认已邀请",
+          "source": "support",
+          "support_route": "email_check",
+          "reply": "已进入下一步：查看邮箱后台是否有邀请记录。",
+          "expect_contains": ["下一步", "邮箱后台", "邀请记录"],
+          "expect_excludes": ["再点确认已邀请", "重新确认"],
+          "max_chars": 36
+        }
+      ]
+    },
+    {
+      "id": "28-diagnosis-email-backend",
+      "title": "邮箱后台证据推进诊断",
+      "tags": ["diagnosis_monotonic"],
+      "turns": [
+        {
+          "message": "确认了，邮箱后台还没看到",
+          "source": "support",
+          "support_route": "email_check_wait",
+          "reply": "确认步骤已完成，现在只检查邮箱后台记录，不再回到确认步骤。",
+          "expect_contains": ["确认步骤已完成", "邮箱后台", "不再回到"],
+          "max_chars": 46
+        },
+        {
+          "message": "现在邮箱后台看到了",
+          "source": "support",
+          "support_route": "quota_check",
+          "reply": "邮箱后台已有记录，下一步只核对点数余额是否到账。",
+          "expect_contains": ["已有记录", "下一步", "点数余额"],
+          "expect_excludes": ["确认已邀请"],
+          "max_chars": 40
+        }
+      ]
+    },
+    {
+      "id": "29-diagnosis-explicit-no-regress",
+      "title": "强证据后不倒退",
+      "tags": ["diagnosis_monotonic"],
+      "turns": [
+        {
+          "message": "已经确认已邀请，邮箱后台也看到了",
+          "source": "support",
+          "support_route": "quota_check",
+          "reply": "证据已到邮箱后台可见阶段，现在只核对额度到账。",
+          "expect_contains": ["邮箱后台可见阶段", "只核对额度到账"],
+          "max_chars": 38
+        },
+        {
+          "message": "额度还是没有",
+          "source": "support",
+          "support_route": "quota_delay_continue",
+          "reply": "继续按到账延迟排查，不会让你重新确认邀请。",
+          "expect_contains": ["到账延迟", "不会", "重新确认邀请"],
+          "expect_excludes": ["先确认已邀请"],
+          "max_chars": 36
+        }
+      ]
+    },
+    {
+      "id": "30-general-question-during-diagnosis",
+      "title": "诊断期间放行普通价格问题",
+      "tags": ["diagnosis_monotonic", "order_unrelated_no_clarification", "quota_500"],
+      "turns": [
+        {
+          "message": "额度没到账，邮箱后台已经有记录",
+          "source": "support",
+          "support_route": "quota_delay",
+          "reply": "已记录邮箱后台证据，当前按到账延迟处理。",
+          "expect_contains": ["邮箱后台证据", "到账延迟"],
+          "max_chars": 32
+        },
+        {
+          "message": "顺便问下500多少钱",
+          "source": "ai",
+          "reply": "500 额度等值 20 美元点数。",
+          "expect_contains": ["500", "20 美元"],
+          "expect_excludes": ["邮箱后台", "重新确认", "哪笔订单"],
+          "max_chars": 22
+        }
+      ]
+    },
+    {
+      "id": "31-diagnosis-new-evidence-advance",
+      "title": "新证据一次推进两步",
+      "tags": ["diagnosis_monotonic"],
+      "turns": [
+        {
+          "message": "我还没确认邀请",
+          "source": "support",
+          "support_route": "pending_confirmation",
+          "reply": "先回兑换页完成“确认已邀请”。",
+          "expect_contains": ["确认已邀请"],
+          "max_chars": 28
+        },
+        {
+          "message": "现在确认了，邮箱也收到邀请了",
+          "source": "support",
+          "support_route": "quota_check",
+          "reply": "确认和邮箱证据都已完成，直接进入额度到账核对。",
+          "expect_contains": ["确认", "邮箱证据", "直接进入", "额度到账"],
+          "expect_excludes": ["请再确认"],
+          "max_chars": 40
+        }
+      ]
+    },
+    {
+      "id": "32-diagnosis-repeat-to-human",
+      "title": "重复未解决后转人工但不执行外部通知",
+      "tags": ["diagnosis_monotonic", "handoff"],
+      "turns": [
+        {
+          "message": "按你说的试了还是没到账",
+          "source": "support",
+          "support_route": "quota_delay_continue",
+          "reply": "我继续按到账延迟记录，再核对一次点数余额。",
+          "expect_contains": ["到账延迟", "点数余额"],
+          "max_chars": 36
+        },
+        {
+          "message": "还是不行",
+          "source": "support",
+          "support_route": "human_handoff",
+          "reply": "同一问题多次未解决，已生成待人工复核的记录。",
+          "expect_contains": ["多次未解决", "人工复核", "记录"],
+          "expect_excludes": ["已退款", "已补发"],
+          "max_chars": 38
+        }
+      ]
+    },
+    {
+      "id": "33-vision-missing-quota",
+      "title": "缺图时不臆测额度",
+      "tags": ["vision_missing", "quota_500"],
+      "turns": [
+        {
+          "message": "截图里是多少额度",
+          "source": "ai",
+          "reply": "我这里没有收到可读截图，暂时不能判断额度，请重发原图。",
+          "expect_contains": ["没有收到可读截图", "不能判断额度", "重发原图"],
+          "expect_excludes": ["250额度", "500额度", "1000额度"],
+          "max_chars": 44
+        },
+        {
+          "message": "那我口述，显示500",
+          "source": "ai",
+          "reply": "按你口述的 500 额度，等值 20 美元点数。",
+          "expect_contains": ["500", "20 美元"],
+          "expect_excludes": ["250", "1000", "10 美元", "40 美元"],
+          "max_chars": 32
+        }
+      ]
+    },
+    {
+      "id": "34-vision-missing-can-buy",
+      "title": "缺图时不直接说能拍",
+      "tags": ["vision_missing"],
+      "turns": [
+        {
+          "message": "这张图能拍吗",
+          "source": "ai",
+          "reply": "我没有收到可读图片，不能直接判断能否拍，请重发邀请页面截图。",
+          "expect_contains": ["没有收到可读图片", "不能直接判断", "重发"],
+          "expect_excludes": ["可以拍", "能拍"],
+          "max_chars": 48
+        },
+        {
+          "message": "页面没显示赠送额度",
+          "source": "keyword",
+          "reply": "没显示送额度，暂时不能拍。",
+          "expect_contains": ["没显示送额度", "暂时不能拍"],
+          "expect_excludes": ["可以拍"],
+          "max_chars": 24
+        }
+      ]
+    },
+    {
+      "id": "35-vision-marker-skips-text-rules",
+      "title": "带图片标记时跳过关键词与 FAQ",
+      "tags": ["vision_missing", "quota_1000"],
+      "turns": [
+        {
+          "message": "帮我看图里是多少",
+          "source": "ai",
+          "image_refs": ["https://img.alicdn.com/synthetic-not-fetched-1000.jpg"],
+          "reply": "合成视觉桩标注为 1000 额度，等值 40 美元点数。",
+          "expect_contains": ["合成视觉桩", "1000", "40 美元"],
+          "expect_attempts": ["support", "ai"],
+          "max_chars": 36
+        },
+        {
+          "message": "这个页面能拍吗",
+          "source": "ai",
+          "image_refs": ["https://img.alicdn.com/synthetic-not-fetched-eligible.jpg"],
+          "reply": "合成视觉桩标注页面含送额度字样；真实结论仍需真实识图验证。",
+          "expect_contains": ["合成视觉桩", "真实识图验证"],
+          "expect_attempts": ["support", "ai"],
+          "max_chars": 52
+        }
+      ]
+    },
+    {
+      "id": "36-vision-mixed-missing",
+      "title": "图缺失时仍回答可确定的文字问题",
+      "tags": ["vision_missing", "compound_question"],
+      "turns": [
+        {
+          "message": "我发图了，顺便问额度有效期",
+          "source": "ai",
+          "reply": "当前没有收到可读图片，图中档位无法判断；额度有效期是永久。",
+          "expect_contains": ["没有收到可读图片", "无法判断", "永久"],
+          "expect_excludes": ["12个月"],
+          "max_chars": 48
+        },
+        {
+          "message": "图还是看不到吗",
+          "source": "ai",
+          "reply": "目前仍没有可读图片，请发送原图，不要只发图片占位提示。",
+          "expect_contains": ["仍没有可读图片", "发送原图"],
+          "max_chars": 42
+        }
+      ]
+    },
+    {
+      "id": "37-ai-disabled-keyword",
+      "title": "AI 关闭时关键词仍优先直答",
+      "tags": ["ai_disabled", "eligibility", "quota_250"],
+      "turns": [
+        {
+          "message": "团队版能用吗",
+          "source": "keyword",
+          "ai_enabled": false,
+          "reply": "只要不是免费版，也不是 Business/Team 团队版，就可以。",
+          "expect_contains": ["不是免费版", "Business", "Team", "就可以"],
+          "expect_attempts": ["support", "keyword"],
+          "max_chars": 48
+        },
+        {
+          "message": "250多少钱",
+          "source": "keyword",
+          "ai_enabled": false,
+          "reply": "250 额度等值 10 美元点数。",
+          "expect_contains": ["250", "10 美元"],
+          "expect_attempts": ["support", "keyword"],
+          "max_chars": 22
+        }
+      ]
+    },
+    {
+      "id": "38-ai-disabled-faq",
+      "title": "AI 关闭时 FAQ 仍可直答",
+      "tags": ["ai_disabled"],
+      "turns": [
+        {
+          "message": "额度有效期多久",
+          "source": "faq",
+          "ai_enabled": false,
+          "reply": "额度永久有效。",
+          "expect_contains": ["永久有效"],
+          "expect_attempts": ["support", "keyword", "faq"],
+          "max_chars": 16
+        },
+        {
+          "message": "能叠加吗",
+          "source": "faq",
+          "ai_enabled": false,
+          "reply": "可以叠加，不会清零原余额。",
+          "expect_contains": ["可以叠加", "不会清零"],
+          "expect_attempts": ["support", "keyword", "faq"],
+          "max_chars": 26
+        }
+      ]
+    },
+    {
+      "id": "39-ai-disabled-default-and-silence",
+      "title": "AI 关闭时走默认或保持静默",
+      "tags": ["ai_disabled"],
+      "turns": [
+        {
+          "message": "你好",
+          "source": "default",
+          "ai_enabled": false,
+          "reply": "您好，请直接说下需要了解的内容。",
+          "expect_contains": ["请直接说", "需要了解"],
+          "expect_attempts": ["support", "keyword", "faq", "ai", "default"],
+          "max_chars": 28
+        },
+        {
+          "message": "[无法识别的系统占位]",
+          "source": "none",
+          "ai_enabled": false,
+          "expected_send_count": 0,
+          "expect_attempts": ["support", "keyword", "faq", "ai", "default"]
+        }
+      ]
+    },
+    {
+      "id": "40-duplicate-entry-and-history",
+      "title": "同一消息去重且后续历史继续",
+      "tags": ["dedup", "short_answer", "quota_500"],
+      "turns": [
+        {
+          "message": "我有500额度",
+          "source": "ai",
+          "entry": "dedup",
+          "repeat": 2,
+          "message_id": "synthetic-duplicate-500",
+          "reply": "收到，500 额度等值 20 美元点数。",
+          "expected_send_count": 1,
+          "expect_contains": ["500", "20 美元"],
+          "expect_excludes": ["有没有额度"],
+          "max_chars": 26
+        },
+        {
+          "message": "有效期呢",
+          "source": "ai",
+          "reply": "这部分额度永久有效。",
+          "expect_contains": ["永久有效"],
+          "expect_excludes": ["12个月"],
+          "max_chars": 20
+        }
+      ]
+    }
+  ]
+}

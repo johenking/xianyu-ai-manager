@@ -23,6 +23,7 @@ import { IconAction, PageHeader, SegmentedNav, WorkSurface } from './ui/Protecte
 import AIProviderManager from './AIProviderManager';
 import AdminAccountsPanel from './AdminAccountsPanel';
 import RegistrationManagement from './RegistrationManagement';
+import InviteCodeManagement from './InviteCodeManagement';
 
 const sectionFields: Record<SettingsSectionKey, string[]> = {
   basic: ['show_default_login_info', 'login_captcha_enabled', 'item_sync_enabled', 'item_sync_interval', 'item_sync_max_pages'],
@@ -364,6 +365,8 @@ const AdminSettings: React.FC = () => {
       </WorkSurface>}
 
       <RegistrationManagement refreshKey={registrationRefreshKey} />
+
+      <InviteCodeManagement />
 
       <AdminAccountsPanel />
 

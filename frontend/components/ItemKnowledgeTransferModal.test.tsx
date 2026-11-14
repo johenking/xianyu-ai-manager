@@ -131,7 +131,7 @@ describe('ItemKnowledgeTransferModal', () => {
     fireEvent.click(within(dialog).getByRole('button', { name: '导入并覆盖' }));
 
     await waitFor(() => expect(importAIItemKnowledge).toHaveBeenCalledWith(
-      'account-1', 'item-a', { cookie_id: 'account-2', item_id: 'item-c' },
+      'account-1', 'item-a', { cookie_id: 'account-2', item_id: 'item-c' }, { publish: false },
     ));
     await waitFor(() => expect(onImported).toHaveBeenCalledWith(
       expect.objectContaining({ item_id: 'item-a' }),
@@ -187,7 +187,7 @@ describe('ItemKnowledgeTransferModal', () => {
     await waitFor(() => expect(copyAIItemKnowledge).toHaveBeenCalledWith('account-1', 'item-a', [
       { cookie_id: 'account-1', item_id: 'item-b' },
       { cookie_id: 'account-2', item_id: 'item-c' },
-    ]));
+    ], { publish: false }));
   });
 
   it('分发页对已有档案的目标给出覆盖提醒，并支持只选无档案', async () => {
@@ -219,5 +219,72 @@ describe('ItemKnowledgeTransferModal', () => {
 
     expect(await screen.findByText(/当前商品还没有可分发的档案/)).toBeTruthy();
     expect(screen.queryByRole('checkbox', { name: /ChatGPT Plus 合租一个月/ })).toBeNull();
+  });
+
+  it('勾选覆盖后直接发布：确认弹窗说明立即生效，提交带 publish 标志', async () => {
+    vi.mocked(copyAIItemKnowledge).mockResolvedValue({
+      message: '已覆盖并发布 2 个商品档案',
+      copied_item_ids: ['item-b', 'item-c'],
+      skipped_item_ids: [],
+      missing_item_ids: [],
+      source_kind: 'draft',
+      copied_count: 2,
+      published_count: 2,
+      skipped_count: 0,
+      missing_count: 0,
+      skipped_reasons: {},
+    } as any);
+    renderModal({ initialTab: 'distribute' });
+    await screen.findByRole('checkbox', { name: /ChatGPT Plus 合租一个月/ });
+
+    fireEvent.click(screen.getByRole('checkbox', { name: '覆盖后直接发布' }));
+    fireEvent.click(screen.getByRole('checkbox', { name: /ChatGPT Plus 合租一个月/ }));
+    fireEvent.click(screen.getByRole('checkbox', { name: /Claude Pro 邀请码 5x/ }));
+    fireEvent.click(screen.getByRole('button', { name: '覆盖并发布所选 2 个商品档案' }));
+
+    const dialog = await screen.findByRole('alertdialog', { name: '覆盖并直接发布' });
+    expect(within(dialog).getByText(/AI 立即按新档案回复买家/)).toBeTruthy();
+    fireEvent.click(within(dialog).getByRole('button', { name: '覆盖并发布' }));
+
+    await waitFor(() => expect(copyAIItemKnowledge).toHaveBeenCalledWith('account-1', 'item-a', [
+      { cookie_id: 'account-1', item_id: 'item-b' },
+      { cookie_id: 'account-2', item_id: 'item-c' },
+    ], { publish: true }));
+    await waitFor(() => expect(
+      within(screen.getByRole('status')).getByText(/已覆盖并发布 2/)
+    ).toBeTruthy());
+  });
+
+  it('当前档案有待确认AI内容时，直接发布复选框禁用并提示原因', async () => {
+    renderModal({ initialTab: 'distribute', pendingCount: 2 });
+    await screen.findByRole('checkbox', { name: /ChatGPT Plus 合租一个月/ });
+
+    const publishToggle = screen.getByRole('checkbox', { name: '覆盖后直接发布' }) as HTMLInputElement;
+    expect(publishToggle.disabled).toBe(true);
+    expect(screen.getByText(/还有 2 条待确认的AI内容/)).toBeTruthy();
+  });
+
+  it('勾选导入后直接发布：确认弹窗说明立即生效，提交带 publish 标志', async () => {
+    vi.mocked(importAIItemKnowledge).mockResolvedValue({
+      message: '已导入并发布为当前商品档案',
+      source_kind: 'draft',
+      ...importedProfile,
+      published_version: 1,
+    } as any);
+    renderModal();
+    fireEvent.click(await screen.findByRole('radio', { name: /Claude Pro 邀请码 5x/ }));
+    fireEvent.click(screen.getByRole('checkbox', { name: '导入后直接发布' }));
+    fireEvent.click(screen.getByRole('button', { name: '导入并发布为当前档案' }));
+
+    const dialog = await screen.findByRole('alertdialog', { name: '导入并直接发布' });
+    expect(within(dialog).getByText(/AI 立即按新档案回复买家/)).toBeTruthy();
+    fireEvent.click(within(dialog).getByRole('button', { name: '导入并发布' }));
+
+    await waitFor(() => expect(importAIItemKnowledge).toHaveBeenCalledWith(
+      'account-1', 'item-a', { cookie_id: 'account-2', item_id: 'item-c' }, { publish: true },
+    ));
+    await waitFor(() => expect(
+      within(screen.getByRole('status')).getByText(/已导入并发布为当前商品档案/)
+    ).toBeTruthy());
   });
 });

@@ -22,6 +22,7 @@ import {
 } from 'lucide-react';
 import type {
   BuyerBehaviorAnalytics,
+  DashboardCardId,
   ItemMetricStatus,
   ItemPerformanceAnalytics,
   ItemTrafficAnalytics,
@@ -44,10 +45,6 @@ import {
   itemDisplayName,
 } from './ui/dashboardParts';
 
-const WEEKDAY_LABELS: Record<string, string> = {
-  '0': '周日', '1': '周一', '2': '周二', '3': '周三', '4': '周四', '5': '周五', '6': '周六',
-};
-const WEEKDAY_ORDER = ['1', '2', '3', '4', '5', '6', '0'];
 const CHART_INITIAL_DIMENSION = { width: 320, height: 240 } as const;
 
 type InsightKey = 'timing' | 'buyers' | 'performance' | 'itemTraffic' | 'metricStatus';
@@ -157,7 +154,8 @@ const BusinessInsights: React.FC<{
   range: { start_date: string; end_date: string };
   /** 摘要数据版本号：变化时静默跟刷各分析区（保留已渲染内容，不闪骨架） */
   refreshSignal?: number;
-}> = ({ range, refreshSignal = 0 }) => {
+  visibleCards?: ReadonlySet<DashboardCardId>;
+}> = ({ range, refreshSignal = 0, visibleCards = new Set(['timing', 'product_performance', 'buyer_behavior', 'account_contribution', 'item_traffic'] as DashboardCardId[]) }) => {
   const [timing, setTiming] = useState<TrafficAnalytics | null>(null);
   const [buyers, setBuyers] = useState<BuyerBehaviorAnalytics | null>(null);
   const [performance, setPerformance] = useState<ItemPerformanceAnalytics | null>(null);
@@ -247,17 +245,21 @@ const BusinessInsights: React.FC<{
     });
   }, [timing]);
 
-  const weekdayData = useMemo(() => {
-    const byWeekday = new Map<string, TrafficAnalytics['weekday'][number]>();
-    for (const entry of timing?.weekday ?? []) byWeekday.set(entry.weekday, entry);
-    return WEEKDAY_ORDER.map((key) => {
-      const entry = byWeekday.get(key);
+  const dailyData = useMemo(() => {
+    const byDate = new Map<string, NonNullable<TrafficAnalytics['daily']>[number]>(
+      (timing?.daily ?? []).map((entry) => [entry.date, entry]),
+    );
+    const end = range.end_date ? new Date(`${range.end_date}T12:00:00Z`) : new Date();
+    const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).format(new Date());
+    return Array.from({ length: 7 }, (_, index) => {
+      const date = new Date(end.getTime() - (6 - index) * 86_400_000).toISOString().slice(0, 10);
+      const entry = byDate.get(date);
       return {
-        label: WEEKDAY_LABELS[key],
+        label: `${date.slice(5)}${date === today ? ' · 进行中' : ''}`,
         raw: entry?.order_count || 0,
       };
     });
-  }, [timing]);
+  }, [range.end_date, timing]);
 
   const itemTrafficWindows = useMemo(() => {
     return (itemTraffic?.observation_windows ?? []).map((entry) => ({
@@ -329,7 +331,7 @@ const BusinessInsights: React.FC<{
   return (
     <div className="space-y-5">
       {/* 订单时段分析 */}
-      <section className={`${PANEL_CLASS} p-6`}>
+      {visibleCards.has('timing') && <section className={`${PANEL_CLASS} p-6`}>
         <PanelTitle
           icon={<Clock className="h-5 w-5 text-gray-400" />}
           title="订单时段分析"
@@ -379,17 +381,17 @@ const BusinessInsights: React.FC<{
               </div>
             </div>
             <div>
-              <p className="mb-3 text-xs font-bold text-gray-500">按星期分布</p>
+              <p className="mb-3 text-xs font-bold text-gray-500">近 7 天每日订单</p>
               <div className="h-[230px]">
-                <PeakBarChart data={weekdayData} />
+                <PeakBarChart data={dailyData} />
               </div>
             </div>
           </div>
         )}
-      </section>
+      </section>}
 
       {/* 成交商品表现 */}
-      <section className={`${PANEL_CLASS} p-6`}>
+      {visibleCards.has('product_performance') && <section className={`${PANEL_CLASS} p-6`}>
         <PanelTitle
           icon={<PackageSearch className="h-5 w-5 text-gray-400" />}
           title="成交商品表现"
@@ -455,15 +457,15 @@ const BusinessInsights: React.FC<{
             </table>
           </div>
         )}
-      </section>
+      </section>}
 
       {/* 商品流量 */}
-      <section className={`${PANEL_CLASS} p-6`}>
+      {visibleCards.has('item_traffic') && <section className={`${PANEL_CLASS} p-6`}>
         <PanelTitle
           icon={<Eye className="h-5 w-5 text-gray-400" />}
           title="商品流量"
-          badge="卖家后台已验证快照"
-          sub="相邻卖家后台快照之间的累计增量，定时采样约每 4 小时一次"
+          badge="商品详情页已验证快照"
+          sub="相邻快照之间的浏览与想要累计增量，定时采样约每 4 小时一次"
         />
 
         {errors.metricStatus && (
@@ -479,7 +481,7 @@ const BusinessInsights: React.FC<{
           <div className="mb-4">
             <InlineNote tone="warn">
               <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-              <span>历史快照仍可查看；当前卖家后台适配器不可用，暂停新增采集。</span>
+              <span>历史快照仍可查看；当前商品详情适配器不可用，暂停新增采集。</span>
             </InlineNote>
           </div>
         )}
@@ -492,7 +494,7 @@ const BusinessInsights: React.FC<{
           <div className="flex h-44 flex-col items-center justify-center px-4 text-center text-gray-400">
             <Database className="mb-3 h-11 w-11 opacity-20" />
             <p className="font-medium">真实商品流量采集尚未启用</p>
-            <p className="mt-2 text-xs">卖家后台适配器完成真实账号验收前，系统不会生成或推测流量数据</p>
+            <p className="mt-2 text-xs">商品详情适配器完成真实账号验收前，系统不会生成或推测流量数据</p>
           </div>
         ) : !hasItemTraffic ? (
           <div className="flex h-44 flex-col items-center justify-center px-4 text-center text-gray-400">
@@ -502,9 +504,8 @@ const BusinessInsights: React.FC<{
           </div>
         ) : (
           <>
-            <div className="mb-5 grid grid-cols-2 divide-x divide-y divide-gray-100 border-y border-gray-100 sm:grid-cols-4 sm:divide-y-0">
-              <div className="p-4 sm:pl-0"><div className="text-xs text-gray-400">曝光增量</div><div className="mt-1 text-xl font-extrabold tabular-nums text-gray-900">{formatCount(itemTraffic!.totals.exposure_delta)}</div></div>
-              <div className="p-4"><div className="text-xs text-gray-400">浏览增量</div><div className="mt-1 text-xl font-extrabold tabular-nums text-gray-900">{formatCount(itemTraffic!.totals.view_delta)}</div></div>
+            <div className="mb-5 grid grid-cols-1 divide-x divide-y divide-gray-100 border-y border-gray-100 sm:grid-cols-3 sm:divide-y-0">
+              <div className="p-4 sm:pl-0"><div className="text-xs text-gray-400">浏览增量</div><div className="mt-1 text-xl font-extrabold tabular-nums text-gray-900">{formatCount(itemTraffic!.totals.view_delta)}</div></div>
               <div className="p-4"><div className="text-xs text-gray-400">想要增量</div><div className="mt-1 text-xl font-extrabold tabular-nums text-gray-900">{formatCount(itemTraffic!.totals.want_delta)}</div></div>
               <div className="p-4 sm:pr-0"><div className="text-xs text-gray-400">可比窗口 / 天数</div><div className="mt-1 text-xl font-extrabold tabular-nums text-gray-900">{itemTraffic!.recommendation_window_count} / {itemTraffic!.recommendation_distinct_days}</div></div>
             </div>
@@ -530,8 +531,8 @@ const BusinessInsights: React.FC<{
                       <XAxis dataKey="label" axisLine={false} tickLine={false} tick={{ fill: '#9CA3AF', fontSize: 11 }} interval={2} />
                       <YAxis allowDecimals={false} axisLine={false} tickLine={false} tick={{ fill: '#9CA3AF', fontSize: 11 }} />
                       <Tooltip content={<LightTooltip />} cursor={{ fill: 'rgba(17, 24, 39, 0.03)' }} />
-                      <Bar dataKey="exposure_delta" name="曝光增量" fill="#111827" radius={[3, 3, 0, 0]} maxBarSize={18} />
-                      <Bar dataKey="view_delta" name="浏览增量" fill="#94A3B8" radius={[3, 3, 0, 0]} maxBarSize={18} />
+                      <Bar dataKey="view_delta" name="浏览增量" fill="#111827" radius={[3, 3, 0, 0]} maxBarSize={18} />
+                      <Bar dataKey="want_delta" name="想要增量" fill="#94A3B8" radius={[3, 3, 0, 0]} maxBarSize={18} />
                     </BarChart>
                   </ResponsiveContainer>
                 </div>
@@ -539,9 +540,9 @@ const BusinessInsights: React.FC<{
               <div>
                 <p className="mb-3 text-xs font-bold text-gray-500">商品流量排行</p>
                 <div className="max-h-[230px] overflow-auto rounded-lg border border-gray-100">
-                  <table className="w-full min-w-[440px] text-left text-sm">
+                  <table className="w-full min-w-[360px] text-left text-sm">
                     <thead className="sticky top-0 bg-white text-xs text-gray-400">
-                      <tr><th className="px-4 py-2.5 font-medium">商品</th><th className="px-4 py-2.5 text-right font-medium">曝光</th><th className="px-4 py-2.5 text-right font-medium">浏览</th><th className="px-4 py-2.5 text-right font-medium">想要</th></tr>
+                      <tr><th className="px-4 py-2.5 font-medium">商品</th><th className="px-4 py-2.5 text-right font-medium">浏览</th><th className="px-4 py-2.5 text-right font-medium">想要</th></tr>
                     </thead>
                     <tbody className="divide-y divide-gray-100">
                       {itemTraffic!.items.map((item) => (
@@ -549,7 +550,6 @@ const BusinessInsights: React.FC<{
                           <td className="max-w-[180px] truncate px-4 py-2.5 font-medium text-gray-900" title={itemDisplayName(item.item_id, itemNames.get(item.item_id))}>
                             {itemDisplayName(item.item_id, itemNames.get(item.item_id))}
                           </td>
-                          <td className="px-4 py-2.5 text-right tabular-nums text-gray-600">{formatCount(item.exposure_delta)}</td>
                           <td className="px-4 py-2.5 text-right font-bold tabular-nums text-gray-900">{formatCount(item.view_delta)}</td>
                           <td className="px-4 py-2.5 text-right tabular-nums text-gray-600">{formatCount(item.want_delta)}</td>
                         </tr>
@@ -561,10 +561,10 @@ const BusinessInsights: React.FC<{
             </div>
           </>
         )}
-      </section>
+      </section>}
 
       {/* 买家行为分析 */}
-      <section className={`${PANEL_CLASS} p-6`}>
+      {visibleCards.has('buyer_behavior') && <section className={`${PANEL_CLASS} p-6`}>
         <PanelTitle
           icon={<Users className="h-5 w-5 text-gray-400" />}
           title="买家行为分析"
@@ -626,7 +626,7 @@ const BusinessInsights: React.FC<{
             </div>
           </>
         )}
-      </section>
+      </section>}
     </div>
   );
 };

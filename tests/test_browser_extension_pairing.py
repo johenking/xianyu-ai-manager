@@ -90,6 +90,33 @@ class BrowserExtensionPairingTests(unittest.TestCase):
         self.assertEqual(again.owner_user_id, 7)
         self.assertEqual(again.status, "validating")
 
+    def test_human_verification_keeps_pairing_reusable_until_expiry(self):
+        status, pairing_token = self.manager.create(7)
+        self.manager.begin_validation(
+            status["pairing_id"],
+            pairing_token,
+            protocol_version=2,
+            remote_host="203.0.113.20",
+        )
+
+        pending = self.manager.require_verification(
+            status["pairing_id"],
+            message="请完成滑块",
+        )
+
+        self.assertEqual(pending["status"], "verification_required")
+        self.assertEqual(pending["error_code"], "human_verification_required")
+        resumed = self.manager.begin_validation(
+            status["pairing_id"],
+            pairing_token,
+            protocol_version=2,
+            remote_host="203.0.113.20",
+        )
+        self.assertEqual(resumed.status, "validating")
+        completed = self.manager.succeed(status["pairing_id"], account_id="account-1")
+        self.assertEqual(completed["status"], "success")
+        self.assertEqual(completed["ended_by"], "validated_and_persisted")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -10,6 +10,9 @@ import {
   getCards,
   getDefaultReplies,
   getDefaultReply,
+  getAIReplyFeedbackCandidates,
+  getAIReplyFeedbackVersions,
+  getRecentAIReplyFeedbackReplies,
   getReplyRules,
   getShippingRules,
 } from '../services/api';
@@ -29,6 +32,15 @@ vi.mock('../services/api', () => ({
   updateDefaultReply: vi.fn(),
   deleteDefaultReply: vi.fn(),
   clearDefaultReplyRecords: vi.fn(),
+  getRecentAIReplyFeedbackReplies: vi.fn(),
+  getAIReplyFeedbackCandidates: vi.fn(),
+  getAIReplyFeedbackVersions: vi.fn(),
+  saveAIReplyFeedbackDraft: vi.fn(),
+  recordAIReplyFeedbackEvaluation: vi.fn(),
+  reviewAIReplyFeedbackCandidate: vi.fn(),
+  publishAIReplyFeedbackCandidate: vi.fn(),
+  rollbackAIReplyFeedbackVersion: vi.fn(),
+  submitAIReplyFeedback: vi.fn(),
 }));
 
 const accounts: AccountDetail[] = [
@@ -62,6 +74,9 @@ describe('Keywords 读取失败的可见错误态与竞态防护', () => {
     vi.mocked(getShippingRules).mockResolvedValue([]);
     vi.mocked(getCards).mockResolvedValue([]);
     vi.mocked(getDefaultReplies).mockResolvedValue({});
+    vi.mocked(getRecentAIReplyFeedbackReplies).mockResolvedValue({ items: [] });
+    vi.mocked(getAIReplyFeedbackCandidates).mockResolvedValue({ items: [] });
+    vi.mocked(getAIReplyFeedbackVersions).mockResolvedValue({ items: [] });
   });
 
   afterEach(() => cleanup());
@@ -168,5 +183,17 @@ describe('Keywords 读取失败的可见错误态与竞态防护', () => {
 
     expect(screen.getByDisplayValue('账号二默认回复')).toBeInTheDocument();
     expect(screen.queryByDisplayValue('账号一默认回复')).not.toBeInTheDocument();
+  });
+
+  it('回复纠错标签挂载真实反馈闭环并按当前账号加载数据', async () => {
+    render(<Keywords />);
+    await screen.findByText('包邮');
+
+    fireEvent.click(screen.getByRole('button', { name: /回复纠错/ }));
+
+    expect(await screen.findByText('真实回复纠错与知识候选')).toBeInTheDocument();
+    await waitFor(() => expect(getRecentAIReplyFeedbackReplies).toHaveBeenCalledWith('account-1', 30));
+    expect(getAIReplyFeedbackCandidates).toHaveBeenCalledWith('account-1');
+    expect(getAIReplyFeedbackVersions).toHaveBeenCalledWith('account-1');
   });
 });

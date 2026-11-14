@@ -329,6 +329,30 @@ def _without_cross_origin_secrets(headers: Mapping[str, str]) -> dict[str, str]:
     }
 
 
+_BODY_READ_CHUNK_BYTES = 64 * 1024
+
+
+async def _read_bounded_body(content: Any, response_limit: int) -> bytes:
+    """Read the whole response body, failing closed once it exceeds ``response_limit``.
+
+    ``StreamReader.read(n)`` only returns whatever is already buffered (≤ n bytes) and
+    does not wait for ``n`` bytes, so a single call silently truncated any body that
+    arrived in more than one chunk (2026-09-02: 118 KB CDN images came back as 587 bytes)
+    and the size cap was never really enforced. Accumulate chunks until EOF instead.
+    """
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in content.iter_chunked(_BODY_READ_CHUNK_BYTES):
+        total += len(chunk)
+        if total > response_limit:
+            raise OutboundRequestError(
+                "response_too_large",
+                "outbound endpoint response is too large",
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 async def request_public_http(
     method: str,
     url: Any,
@@ -421,12 +445,7 @@ async def request_public_http(
                                 current_json = None
                             continue
 
-                        body = await response.content.read(response_limit + 1)
-                        if len(body) > response_limit:
-                            raise OutboundRequestError(
-                                "response_too_large",
-                                "outbound endpoint response is too large",
-                            )
+                        body = await _read_bounded_body(response.content, response_limit)
                         return PublicHTTPResponse(
                             status=int(response.status),
                             headers=dict(response.headers),

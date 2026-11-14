@@ -104,6 +104,9 @@ class QRLoginSession:
         self.terminal_at = None
         self.ended_by = ""
         self.has_l3_memory = False
+        # 建档就地验证的三态结论：True=实测可用、False=实测不可用（落库要如实
+        # 清掉旧标记）、None=没验证过，落库时保持原值不动。
+        self.l3_quick_entry_verified = None
         self.interaction_channel = BrowserInteractionChannel()
 
     def is_expired(self) -> bool:
@@ -228,7 +231,15 @@ class QRLoginManager:
                 continue
             if not isinstance(source, (httpx.Cookies, dict)):
                 continue
-            items = list(source.items())
+            # A CookieJar may hold the same name at several domains/paths.
+            # Mapping.items() resolves by name and raises CookieConflict in
+            # that case. Iterate scoped entries; later response cookies keep
+            # the existing last-response-wins precedence of the flat session.
+            items = (
+                ((cookie.name, cookie.value) for cookie in source.jar)
+                if isinstance(source, httpx.Cookies)
+                else source.items()
+            )
             for name, value in items:
                 if name and value is not None:
                     session.cookies[str(name)] = str(value)
@@ -488,6 +499,8 @@ class QRLoginManager:
 
     async def _validate_candidate_session(self, session: QRLoginSession) -> bool:
         """Validate a candidate Cookie through the real message-token API."""
+        if session.status in {"expired", "cancelled", "error"}:
+            return False
         claimed_unb = str(session.unb or session.cookies.get("unb") or "").strip()
         if not claimed_unb or not has_core_session_cookies(session.cookies):
             self._mark_terminal(
@@ -500,10 +513,16 @@ class QRLoginManager:
             session.validated = False
             return False
 
+        session.status = "processing"
+        session.validated = False
+        session.error_code = None
+        session.message = "已确认扫码，正在验证登录状态"
         result = await self.session_validator(
             cookies_to_string(session.cookies),
             detect_default_browser_user_agent(),
         )
+        if session.status != "processing":
+            return False
         result_unb = str((result.cookies or {}).get("unb") or "").strip()
         if result_unb and result_unb != claimed_unb:
             self._mark_terminal(
@@ -519,12 +538,18 @@ class QRLoginManager:
         if result.succeeded:
             session.cookies.update(result.cookies or {})
             session.unb = claimed_unb
+            session.message = "已确认扫码，正在完成登录状态交接"
+            # Building browser memory can rotate cookie2. Do not let the
+            # polling endpoint persist/remove this session until that work
+            # has returned its final cookies, including any memory verdict.
+            session.has_l3_memory = await self._seed_l3_memory(session)
+            if session.status != "processing":
+                return False
             session.status = "success"
             session.error_code = None
             session.message = "扫码登录成功"
             session.validated = True
             session.ended_by = "session_validated"
-            session.has_l3_memory = await self._seed_l3_memory(session)
             return True
 
         if result.status == PROBE_VERIFICATION_REQUIRED:
@@ -582,6 +607,7 @@ class QRLoginManager:
             # 建档验证可能点「快速进入」换发了新会话（旧 cookie2 或已被服务端
             # 轮换），必须把最新集合合并回扫码会话，后续落库才是活的。
             session.cookies.update(fresh)
+        session.l3_quick_entry_verified = getattr(result, "quick_entry_verified", None)
         succeeded = bool(getattr(result, "succeeded", result))
         if succeeded:
             logger.info("扫码登录已写入浏览器记忆: session={}", session.session_id)
@@ -651,10 +677,9 @@ class QRLoginManager:
                             break
                         else:
                             # 先收集扫码 Cookie，再通过真实消息会话接口校验。
-                            for k, v in resp.cookies.items():
-                                session.cookies[k] = v
-                                if k == 'unb':
-                                    session.unb = v
+                            # _poll_qrcode_status already merged the complete
+                            # redirect-aware jar, including scoped duplicates.
+                            session.unb = session.cookies.get('unb')
                             await self._validate_candidate_session(session)
                             logger.info(
                                 f"扫码登录校验完成: {session_id}, "
@@ -844,7 +869,11 @@ class QRLoginManager:
                         return
                     session.verification_browser_status = 'success'
                     session.verification_error = None
-                    session.has_l3_memory = True
+                    # promote_profile 会整体替换 browser_data/user_<unb>，建档
+                    # 阶段那次就地验证的结论对新档案已不成立；新档案的「快速
+                    # 进入」从没被实测过，如实回 0 而不是接着虚标。
+                    session.has_l3_memory = False
+                    session.l3_quick_entry_verified = False
                     remove_verification_screenshot(session.verification_screenshot_path)
                     session.verification_screenshot_path = None
                     logger.info(
@@ -1000,7 +1029,7 @@ class QRLoginManager:
             else:
                 result['message'] = session.message or '正在识别闲鱼安全验证方式'
 
-        if session.status in {'error', 'expired', 'cancelled'} and session.message:
+        if session.status in {'processing', 'error', 'expired', 'cancelled'} and session.message:
             result['message'] = session.message
             if session.error_code:
                 result['error_code'] = session.error_code
@@ -1093,6 +1122,7 @@ class QRLoginManager:
                 'cookies': self._cookie_marshal(session.cookies),
                 'unb': session.unb,
                 'has_l3_memory': bool(session.has_l3_memory),
+                'l3_quick_entry_verified': session.l3_quick_entry_verified,
             }
         return None
 

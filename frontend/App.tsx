@@ -11,6 +11,7 @@ const pageLoaders = {
   delivery: () => import('./components/AutoDelivery'),
   items: () => import('./components/ItemList'),
   keywords: () => import('./components/Keywords'),
+  settlements: () => import('./components/SettlementCenter'),
   settings: () => import('./components/Settings'),
 };
 
@@ -21,6 +22,7 @@ const ItemList = lazy(pageLoaders.items);
 const Settings = lazy(pageLoaders.settings);
 const Keywords = lazy(pageLoaders.keywords);
 const AutoDelivery = lazy(pageLoaders.delivery);
+const SettlementCenter = lazy(pageLoaders.settlements);
 
 type PageKey = keyof typeof pageLoaders;
 
@@ -40,7 +42,7 @@ const PageLoading: React.FC = () => (
 const App: React.FC = () => {
   const [isLoggedIn, setIsLoggedIn] = useState(false);
   const [isAdmin, setIsAdmin] = useState(false);
-  const [activeTab, setActiveTab] = useState('dashboard');
+  const [activeTab, setActiveTab] = useState(() => new URLSearchParams(window.location.search).get('page') === 'accounts' || /^#support=[a-f0-9]{32}$/.test(location.hash) ? 'accounts' : 'dashboard');
   const [checkingAuth, setCheckingAuth] = useState(true);
   const [authError, setAuthError] = useState('');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
@@ -161,6 +163,7 @@ const App: React.FC = () => {
       case 'delivery': return <AutoDelivery />;
       case 'items': return <ItemList />;
       case 'keywords': return <Keywords />;
+      case 'settlements': return <SettlementCenter />;
       case 'settings': return <Settings isAdmin={isAdmin} />;
       default: return <Dashboard isAdmin={isAdmin} />;
     }

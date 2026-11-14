@@ -366,6 +366,7 @@ const ItemKnowledgeModal: React.FC<ItemKnowledgeModalProps> = ({ item, onClose, 
           canDistribute={hasKnowledgeContent(knowledge)}
           initialTab={transferOpen}
           dirty={dirty}
+          pendingCount={pendingCount}
           onBeforeDistribute={async () => {
             const saved = await saveAIItemKnowledgeDraft(item.cookie_id, item.item_id, knowledge);
             setProfile(saved);
@@ -377,7 +378,7 @@ const ItemKnowledgeModal: React.FC<ItemKnowledgeModalProps> = ({ item, onClose, 
             setKnowledge(normalizeItemKnowledge(imported.draft));
             setDirty(false);
             setError('');
-            setMessage('已导入档案为当前草稿，确认内容后再发布');
+            setMessage(imported.message || '已导入档案为当前草稿，确认内容后再发布');
           }}
           onClose={() => setTransferOpen(false)}
         />

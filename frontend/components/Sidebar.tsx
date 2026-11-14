@@ -1,5 +1,5 @@
 import React from 'react';
-import { LayoutDashboard, Users, ShoppingBag, PackageCheck, Settings, LogOut, Box, Sparkles, MessageSquare, X } from 'lucide-react';
+import { LayoutDashboard, Users, ShoppingBag, PackageCheck, Settings, LogOut, Box, Sparkles, MessageSquare, WalletCards, X } from 'lucide-react';
 import BrandLockup from './BrandLockup';
 
 interface SidebarProps {
@@ -19,6 +19,7 @@ const Sidebar: React.FC<SidebarProps> = ({ activeTab, setActiveTab, onPreloadTab
     { id: 'delivery', icon: PackageCheck, label: '自动发货' },
     { id: 'items', icon: Box, label: '商品管理' },
     { id: 'keywords', icon: MessageSquare, label: '关键词管理' },
+    { id: 'settlements', icon: WalletCards, label: '结算中心' },
     { id: 'settings', icon: Settings, label: '系统与AI' },
   ];
 

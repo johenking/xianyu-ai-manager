@@ -23,6 +23,10 @@ DEVICE_CHALLENGE_TTL_SECONDS = 60
 # 扩展每分钟轮询一次续期任务；60 秒 TTL 与轮询周期几乎相等，设备稍慢即错过、导致
 # “已绑定却续期失败”。放宽到 5 分钟，给领取留出足够窗口。
 RENEWAL_TASK_TTL_SECONDS = 300
+# 任务进入 action_required（需人工验证）后，浏览器插件会在 expiresAt 之后再守候
+# 14 分钟等用户操作，见 browser_extension/background.js 的 `task.expiresAt + 14 * 60`。
+# 服务端判断任务是否仍在进行中必须用同一个宽限，两边改动要同步。
+CLIENT_RENEWAL_ACTION_GRACE_SECONDS = 14 * 60
 CLIENT_LOGIN_TTL_SECONDS = 300
 DEVICE_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{16,80}$")
 ALLOWED_DEVICE_PURPOSES = {
@@ -680,6 +684,7 @@ client_login_sessions = ClientLoginSessionManager()
 
 __all__ = [
     "CLIENT_LOGIN_TTL_SECONDS",
+    "CLIENT_RENEWAL_ACTION_GRACE_SECONDS",
     "ClientBrowserError",
     "ClientLoginSessionManager",
     "DeviceChallengeManager",

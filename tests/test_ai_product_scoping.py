@@ -336,7 +336,9 @@ class AIProductScopingTests(unittest.TestCase):
                 "account-1", "item-a", request, current_user={"user_id": 1}
             )
 
-        copy.assert_called_once_with("account-1", "item-a", [("account-1", "item-b")])
+        copy.assert_called_once_with(
+            "account-1", "item-a", [("account-1", "item-b")], publish=False
+        )
         self.assertEqual(result["copied_item_ids"], ["item-b"])
 
     def test_generation_prompt_contains_seller_overview(self):
@@ -357,6 +359,69 @@ class AIProductScopingTests(unittest.TestCase):
 
         messages = call.call_args.args[2]
         self.assertIn("卖家说明：这是官网代充，不是礼品卡", messages[1]["content"])
+
+    def test_generation_retries_unterminated_json_for_long_plain_text_overview(self):
+        long_overview = (
+            "这个商品适用于账号本身已有邀请好友功能并且邀请页面能看到奖励点数的买家，"
+            "拍前确认入口、点数、账号类型和本月次数，拍后选择点数并确认条件再发货；"
+            "发货后兑换邮箱、发送邀请、回站确认处理，异常时按待处理或已接受未到账分别排查。"
+        ) * 12
+        truncated = '{"overview":{},"process":[{"text":"第一步选择对应点数'
+        repaired = (
+            '{"overview":{},"pricing":[],"process":[{"text":"第一步选择对应点数"}],'
+            '"after_sales":[],"forbidden":[],"faqs":[],"notes":[]}'
+        )
+        with patch.object(self.engine, "is_ai_enabled", return_value=True), \
+             patch.object(self.db, "get_ai_reply_settings", return_value={
+                 "api_key": "test-key",
+                 "base_url": "https://api.example.com/v1",
+                 "model_name": "test-model",
+             }), \
+             patch.object(self.engine, "_create_openai_client", return_value=object()), \
+             patch.object(self.engine, "_call_openai_api", side_effect=[truncated, repaired]) as call:
+            result = self.engine.generate_item_knowledge_draft(
+                {"title": "Codex邀请", "price": "10", "desc": "商品详情"},
+                "account-1",
+                seller_overview=long_overview,
+            )
+
+        self.assertEqual(call.call_count, 2)
+        self.assertIn(long_overview, call.call_args_list[0].args[2][1]["content"])
+        self.assertEqual(call.call_args_list[0].kwargs["max_tokens"], 2400)
+        self.assertIn("上一版输出不是完整有效的JSON", call.call_args_list[1].args[2][0]["content"])
+        self.assertEqual(result["process"][0]["text"], "第一步选择对应点数")
+
+    def test_generation_hides_json_decoder_details_after_expect_value_retry_failure(self):
+        first = '{"overview":{},"process":'
+        second = '{"overview":{},"process":[{"text":'
+        with patch.object(self.engine, "is_ai_enabled", return_value=True), \
+             patch.object(self.db, "get_ai_reply_settings", return_value={
+                 "api_key": "test-key",
+                 "base_url": "https://api.example.com/v1",
+                 "model_name": "test-model",
+             }), \
+             patch.object(self.engine, "_create_openai_client", return_value=object()), \
+             patch.object(self.engine, "_call_openai_api", side_effect=[first, second]):
+            with self.assertRaises(ValueError) as raised:
+                self.engine.generate_item_knowledge_draft(
+                    {"title": "Codex邀请", "price": "10", "desc": "商品详情"},
+                    "account-1",
+                    seller_overview="普通中文长文本，不是JSON。",
+                )
+
+        message = str(raised.exception)
+        self.assertIn("商品概览已保留", message)
+        self.assertNotIn("line", message.lower())
+        self.assertNotIn("column", message.lower())
+        self.assertNotIn("char", message.lower())
+
+    def test_item_knowledge_parser_accepts_valid_object_with_model_prefix_and_suffix(self):
+        draft = self.engine.parse_item_knowledge_draft(
+            'overview 必须是 {}。这里是整理结果：\n'
+            '{"overview":{},"notes":[{"text":"按页面流程操作"}]}\n完成'
+        )
+
+        self.assertEqual(draft["notes"][0]["text"], "按页面流程操作")
 
     def test_copy_knowledge_creates_target_draft_without_publishing_it(self):
         self._insert_item("item-a", "Claude商品A")

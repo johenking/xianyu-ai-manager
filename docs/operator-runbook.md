@@ -2,6 +2,30 @@
 
 > **⚠️ 生产位置已变更（2026-08-27）**：唯一活跃生产不再是本机 Mac 的 8091 LaunchAgent，而是云 HOST `app-suite-candidate` 上的 Docker 容器 `app-a-cloud-app-a-1`（回环 18091→容器 8080，release `/opt/app-suite-cloud/releases/cutover-20260827`，公网 `xianyu.cxywjx.top` / `xianyu-cloud.cxywjx.top` 走 VM 上的 cloudflared 隧道 `app-suite-cloud`）。当前发布方式：以运行中镜像为基底构建派生镜像（仅 COPY 任务文件）→ 更新 `manifest.env` → `docker compose -p app-a-cloud up -d --wait app-a` → 核验容器 healthy、18091 与公网双域名 readiness、迁移号、账号 listener 心跳；回滚脚本放同一 release 目录。拓扑与 ssh 入口见 `自动化/cloud-deploy/PROGRESS.md` 顶部「当前生产」。本手册以下 Mac 8091/LaunchAgent 章节仅适用于已冻结的本机回滚副本。
 
+## 账号登录失效强提醒
+
+当前生产镜像为 `xianyu-ai-manager:france-login-alert-20261001T025717Z`，迁移保持 `2026091602`。法国鱼已启用飞书即时提醒与 Flashduty 0／2／5 分钟有限升级，原 Bark 绑定禁用，邮件与 QQ 邮箱不参与。完整检测、去重、恢复门禁、新账号接入和合成验收流程见[账号登录失效强提醒](account-login-strong-alert.md)，本次发布与 `Critical → Ok` 证据见[验证记录](../outputs/france-alert-channel-bind-20261001/verification-record.md)。
+
+日常只读核查需确认：运行镜像和 manifest 一致、容器 healthy/restart0、双公网 ready、迁移号、目标 listener 心跳、目标事件是否 `closed`、两条专用渠道只绑定目标账号、邮件和 Bark 未进入强提醒。不要为了验收让真实账号退出；使用明确标注为合成测试的稳定 `alert_key`，测试结束必须发送 `Ok` 并确认飞书恢复消息。电话是否实际响铃只能由手机通话记录证明。
+
+新增账号优先走配置化渠道绑定；不要复制法国鱼的 `alert_key`、状态键或渠道绑定。Webhook、Integration Key、飞书签名和原始账号标识不得写入 Git、普通日志、文档或项目记忆。临时凭据文件使用 `0600`，绑定和验证完成后删除。
+
+## 结算中心运维与核对
+
+当前结算来源只读取 `outputs/frontend-current-release.json`、[发布记录](../outputs/settlement-monthly-20260916/verification-record.md)和[Neat Freak收尾](../outputs/settlement-monthly-20260916/neat-closeout-20260916/closeout.md)。运行镜像、入口和迁移须按新鲜收据确认；不能再把旧七天工作台081847Z或纯手机静态235203Z视为当前发布。纯静态发布可能导致运行镜像与持久镜像不同，须逐项证明合法差异，不能宽泛忽略全清单漂移。
+
+日常操作见[结算说明](settlement-center.md)：固定月内分段、填截至期末的当月累计、核对后确认，实际到账另记。保留原合作起点；缺首次基准必须明确补录，未结束期不可确认。真实账单和收款不是发布验收夹具。
+
+只读运维不调用 `ops/settlement_monthly_release.py verify` 或旧发布驱动的 verify：这些入口会覆盖原部署收据且断言发布时配置，不适合日后配置已正常变化的例行核查。使用独立带时间的只读快照保存镜像/启动时间、健康、文件摘要、迁移、配置哈希、匿名鉴权和脱敏日志统计；不输出账号标识、Cookie、真实金额或买家消息。`runtime_sessions` 不是监听器计数，心跳行数也不是逐账号真人登录验收。
+
+本次1601候选只从已核实的生产schema增加月结算迁移，未混入维护树并行未发布的1502。运维先核对预期迁移而非要求任何升级都保持版本号不变；生产副本演练、旧表不变性、源文件白名单和原子加载是不同门禁。不要重跑已成功的 build/prepare/apply 单元；结果不明时读取同一单元收据，不重复加载。
+
+独立回退目录 `_rollback/settlement-monthly-20260916T031758Z` 内保存入口、冻结驱动、support、QA及发布/准备收据。备份 `/app/backups/settlement-monthly-20260916T031758Z.sqlite3` 位于持久卷，74289152字节、0600；实际完整性及依赖核验见收尾记录。云端成功单元 `/home/ubuntu/settlement-monthly-20260916T031758Z`、固定镜像、本地完整源码和旧回退链全部保留。
+
+回退不恢复旧数据库。有任何monthly entry（包括账单已作废的历史记录）时，旧七天写入语义不再是安全回退目标；独立只读数据门禁会拒绝，应做兼容修复。即使先前快照为空，回退前仍须停止业务写入、重新核对、取得额外明确授权，不能以旧快照永久放行。旧版本能够读取升级库及写普通订单，不等于支持新月历记账。
+
+维护源位于项目AGENTS标明的iCloud文稿根。冻结构建基于最新完整源及本任务白名单，不打包整份脏树；iCloud复制使用逐字节读写，依赖导入挂起则使用已验证的非iCloud隔离环境。`settlement_workspace_prepare.py` 和旧发布驱动保留为历史来源；其中SSH连接函数可在核实凭据路径后复用，但其旧baseline/apply命令不能直接用于当前发布。
+
 ## Local Start
 
 ```bash
@@ -16,7 +40,7 @@ Open `http://127.0.0.1:8091`. If tmux manages the service, inspect it without re
 tmux capture-pane -t xianyu-butler -p -S -200
 ```
 
-## Current Mac Public Tunnel
+## Historical Mac Public Tunnel (frozen rollback only)
 
 On this Mac, `https://xianyu.cxywjx.top` routes through the existing Cloudflare Tunnel to `http://127.0.0.1:8091`. Verify the process path before claiming a release is deployed:
 
@@ -30,7 +54,73 @@ curl -sS https://xianyu.cxywjx.top/ | rg 'static/assets/index-'
 
 Inspect the command line of the process listening on port `8091` to identify the live runtime directory; do not infer it from the current shell. Preserve `data/`, `logs/`, `browser_data/`, `.venv/`, and `static/uploads/` during local deployments. Cloudflare can keep old hashed assets alive with `cf-cache-status: HIT`; if the public HTML points at the new entry bundle and local `/static/assets/<old>.js` is 404, the stale asset response is cache, not the running server.
 
-The maintained source and installed runtime are separate trees. Build frontend assets only from `/Users/mac/Documents/咸鱼监控台/frontend`; reject candidates unless Auto Delivery is present and Skill Center, native-helper code, and user-facing “本机助手” wording are absent. Deploy only task-related backend files and verified static assets. Preserve production dirty changes and runtime data, keep static publication online, and reload the backend once only when new Python code must be loaded.
+The maintained source and installed runtime are separate trees. Build frontend assets only from `/Users/mac/Library/Mobile Documents/com~apple~CloudDocs/Documents/文稿 - 橙·轩Mac/咸鱼监控台/frontend`; reject candidates unless Auto Delivery is present and Skill Center, native-helper code, and user-facing “本机助手” wording are absent. Deploy only task-related backend files and verified static assets. Preserve production dirty changes and runtime data, keep static publication online, and reload the backend once only when new Python code must be loaded.
+
+### 历史指定账号固定回复例外与链接维护
+
+本节保留 2026-09-17 固定回复阶段的运维与回退材料，不代表当前法国鱼配置。2026-10-01 新鲜生产回读确认法国鱼默认回复关闭、账号AI开启、`reply_once=0`、关键词5条；当前状态以前文登录强提醒发布和实时回读为准。旧“统一启用AI”、固定回复恢复或单账号质量脚本均不得原样重跑。小小杂货铺当前配置也必须单独回读，不能从本历史段落推断。
+
+以下小小杂货铺链接脚本属于 2026-09-16 历史工具。当前配置需先独立回读；只有再次获得同一范围授权并确认目标仍是历史合同后，才可用于只改获准分享块、保留原前缀／后缀与账号开关并同步历史10条同文关键词：
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 python3 ops/update_unified_reply_link.py verify --unit unified-reply-link-20260916T093931001069Z
+```
+
+以下法国鱼脚本只用于离线复盘 2026-09-17 历史固定回复阶段；当前法国鱼已不是该配置，现网不得执行，也不得把其 verify 结果当作当前状态：
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 python3 ops/enable_france_unified_reply.py verify --unit france-unified-reply-20260917T082424000000Z
+```
+
+任一复核遇到身份、源码、文案、关键词数量、开关或受保护配置漂移必须停止。历史回退入口 `/opt/app-suite-cloud/releases/cutover-20260827/_rollback/france-unified-reply-20260917T082424Z/rollback.sh` 会恢复旧回复配置并切换旧镜像，不能与当前登录强提醒回退混用；若确需复盘或回退，必须先按当前生产重新评估影响并单独取得授权。
+
+`ops/restore_unified_reply_settings.py`是9月15日旧文案开关恢复工具，保留为历史依赖；不得修改其摘要或用它绕过当前保护。配置通过、内部ready、公网ready、账号登录刷新和平台成功回执分别记录；程序或服务健康不能代替真实待付款／新入站事件送达。
+
+### AI 会话状态与灰度运维
+
+历史快照（2026-09-14 13:43 UTC）：当时用户要求全账号 on，10 账号质量模式及订单闭环显式名单生效，随后又经历指定固定回复等配置变化。当前任何 AI、固定回复或白名单操作都必须先读取实时账号配置，并以 [Handoff](handoff.md) 为当前入口；不得让本历史快照或前一节历史脚本覆盖现场。`ops/ai_quality_rollout_all.py` 当时使用已发布镜像，备份环境与数据库，仅更新两组模式／名单，并关闭 1 项会抢先固定直答的 enabled（原内容保留）。收据及回退说明见[全账号启用记录](../outputs/ai-conversation-quality-20260914/all-accounts-on/verification-record.md)。新增账号仍需加入名单；不写 `*` 或空名单代表全量，保留人工暂停和账号开关。
+
+本次配置回退使用`/opt/app-suite-cloud/releases/cutover-20260827/_rollback/all-quality-on-20260914T134304Z/restore.sh`，只恢复此前实际运行的质量/订单开关与固定直答enabled，保留同镜像及现库。它与下方“回退至旧镜像”的发布回退不同，不应混用。实际配置已变为10账号后，旧单账号脚本会因范围检查停止，不应盲重跑。
+
+2026-09-14 14:45 UTC本地清理已将7份过期组装目录归入`outputs/ai-conversation-quality-20260914/all-accounts-on/neat-closeout-20260914/superseded-assemblies.tar.gz`，4046个非缓存文件经逐成员哈希与权限校验，另清理88项可再生成字节码。`ai_quality_release_assemble.py`和`ai_quality_release_finalize.py`的部分历史默认参数仍引用这些旧目录：复现历史时先校验归档并解包至新建空目录、核对逐文件清单，再选择恢复副本；不得把旧默认参数用于发布当前生产。最终冻结候选和现用发布目录未清理。[清理、校验和恢复说明](../outputs/ai-conversation-quality-20260914/all-accounts-on/neat-closeout-20260914/closeout.md)包含精确归档范围。
+
+`all-quality-on-20260914T134304Z/restore.sh`仍依赖同目录`rollout.py`/私有状态和前次部署回退目录的`cloud.py`；这些仍有效的回退文件及数据库/环境备份全部保留，不能只按日期判断无用。
+
+以下单账号shadow描述为13:43 UTC之前的历史阶段：
+
+2026-09-14 13:06 UTC复核仍为既定单账号shadow。用户已授权该账号on并接手自行执行，会话交付脚本为`enable-france-quality-on.sh`；收尾未代为再次执行。脚本成功收据位于云端`_rollback/france-quality-on-<timestamp>/result.json`，须连同实时模式核对。附件语法验证与SHA-256见[交付收尾记录](../outputs/ai-conversation-quality-20260914/neat-closeout-20260914/closeout.md)。脚本固定版本与单账号范围，核验不符应停止，不可自行扩大名单。
+
+`ops/ai_quality_release_postverify.py`是12:26 UTC发布时的专用检查：它断言shadow，并以独占创建方式保存原收据。切换on后不得直接重跑它并据此判定故障，也不能覆盖旧收据；通用只读现状可用`ops/verify_conversation_quality_baseline.py`写入新的输出路径。容器切换与买家回答质量仍分别核验。
+
+2026-09-14已部署代码使用 `AI_REPLY_CONVERSATION_QUALITY_MODE=off|shadow|on` 和 `AI_REPLY_CONVERSATION_QUALITY_ACCOUNTS`（逗号分隔账号白名单）。缺省为 off，名单为空或当前账号不在名单内均视为 off；AI 总开关及账号 AI 开关仍优先。`shadow` 只生成丢弃的候选并记录脱敏运行指标，不写正式会话、事实或人工待办；`on` 才启用入站事件/代次、结构化事实和统一回复。不要把旧额度记忆/订单闭环白名单混当新模式已启用。
+
+2026-09-14 12:20 UTC已发布镜像`ai-quality-20260914T121845Z`及迁移`2026091401`（会话事件）、`2026091402`（反馈）、`2026091403`（补开发早期库字段）。当前新质量模式为原定单账号shadow；生效on与扩大账号范围是另外的动作。部署前最终镜像启动、旧镜像读取/写入升级库和生产副本迁移均通过，详情见Handoff。`--mode integration` 的回放运行完成、合成provider返回预置答案、模型请求成功、语义评分和真实买家观察分别记录，不能把退出0或health ready当成回答合格。
+
+本次回退入口为云端`/opt/app-suite-cloud/releases/cutover-20260827/_rollback/ai-quality-20260914T121845Z/rollback.sh`，回到`card-receipt-exclude-20260913`并还原本次质量开关；保留升级库及新增会话，不用旧数据库覆盖新数据。只在明确需要回退时运行。公网首页含Cloudflare统计脚本，核验时仅允许该脚本和标签间空白差异；应用JS/CSS/分包仍需原始字节哈希一致。
+
+故障定位先核对本轮入站 event/generation、实际送达状态、pending question 的维度/事件、事实来源和当前主体，再看商品已发布知识；不要先换模型或反复添加固定话术。模型返回损坏 JSON 时应拒绝内部封装，不将 `updates` 等内部字段发送给买家。只在受控排查中查看受权限保护的会话内容，日志和部署证据不输出原买家消息或密钥。
+
+当前运行快照统一见 [Handoff](handoff.md)。AI 自动回复总开关、账号 `ai_enabled`、订单闭环白名单及额度记忆白名单必须分别核对。两个新功能开关关闭不代表 AI 自动回复关闭；共享镜像中的未门控关键词/提示变更仍可能影响其他账号。
+
+单账号发布前要求白名单非空且唯一命中；stdin 脚本使用 `docker exec -i`，显式检查输出标记。Shadow 必须禁止写正式会话、状态和待办。当前发布未完成完整 Shadow/40 组质量验收，勿以健康替代效果。
+
+回滚需区分两个层次：上层热修回到 14 列兼容镜像；会话迁移之前的旧镜像使用无列名 9 值 INSERT，与 14 列表不兼容。后者在离线兼容验证完成前不得执行；保留现有数据库，不用旧备份覆盖新业务数据。旧回滚脚本还缺少文件漂移拦截，`--check` 仅为资源存在性检查。
+
+### 全账号规则与回复出口拦截
+
+2026-09-10 规则发布时的快照：当时全部 10 个账号各有且仅有 10 条启用全局规则，10 个账号的启用规则集合一致；历史多余全局规则只停用、不删除，商品级规则不计入该数量。该规则发布基线镜像为 `xianyu-ai-manager:reply-guard-rule-sync-20260910T114953-0800`，迁移号为 `2026090201`。
+
+所有客户可见文本必须经过 `XianyuLive.send_msg` 最终出口检测。检测覆盖生成回复、FAQ、关键词、固定系统回复、转人工和重答；指定词族的大小写、空格、标点分隔变体命中后，丢弃原文并发送固定兜底文案 `您好，请直接说下需求，我来帮您处理。`。内部提示词、历史日志、商品级规则、FAQ 内容和非回复业务逻辑不因该拦截改变。
+
+发布核验与回滚使用同一证据单元：
+
+```bash
+OUT="/Users/mac/Documents/咸鱼监控台/outputs/reply-guard-rule-sync-20260910T114811+0800"
+sed -n '1,240p' "$OUT/evidence/verification-record.md"
+ls -l "$OUT/rollback/rollback-all.sh"
+```
+
+回滚脚本会同时切换规则数据和应用镜像，默认只在明确批准后执行。回滚前先确认当前容器、规则快照和 readiness；回滚后重新核对 10 个账号规则计数、SQLite 完整性、单监听、双公网 readiness 与日志窗口，不删除停用历史规则。
 
 The current production schema includes product delivery binding (`2026081302`), seller auto-rating (`2026081601`), the delivery center (`2026082401`), and account L3 browser-memory flags (`2026082502`). Migration version alone does not prove the service or public bundle was upgraded. Before calling any revision deployed, verify the listening process path, health response, HTML entry bundle and every referenced asset, public page version, account listeners, and default-off external-write switches. Keep dated rollout evidence in `docs/handoff.md` rather than treating this checklist as proof.
 
@@ -79,7 +169,7 @@ Back up `data/.ai_provider_key`, `data/.account_credential_key`, and `data/.syst
 
 ## Auto Delivery Delivery Center
 
-Use the maintained frontend at `/Users/mac/Documents/咸鱼监控台/frontend` and the single-worker runtime. The workbench is deliberately three pages: 商品配置, 资源库, and 发货记录. Resource types are fixed资料 (paste a link, extraction code, and instructions), 一次一密 (one value per line or CSV `secret` column), 图片, and 幂等 API. Empty resources cannot be created; an item mode is an atomic `off/resource/invite` choice, and an explicitly unavailable resource fails closed rather than falling back to a keyword or another resource.
+Use the maintained frontend at `/Users/mac/Library/Mobile Documents/com~apple~CloudDocs/Documents/文稿 - 橙·轩Mac/咸鱼监控台/frontend` and the single-worker runtime. The workbench is deliberately three pages: 商品配置, 资源库, and 发货记录. Resource types are fixed资料 (paste a link, extraction code, and instructions), 一次一密 (one value per line or CSV `secret` column), 图片, and 幂等 API. Empty resources cannot be created; an item mode is an atomic `off/resource/invite` choice, and an explicitly unavailable resource fails closed rather than falling back to a keyword or another resource.
 
 For a one-time-secret replenishment, open 资源库 → resource detail, choose 逐行粘贴 or CSV, inspect the precheck count and duplicate count, then confirm. The server trims blanks and deduplicates against both current stock and historical reservations. Check `available/reserved/used/review/bound` after import. A partial batch response changes only successful rows; failed rows remain selected for correction.
 
@@ -121,7 +211,7 @@ The frontend build writes to `static/`. It keeps the current and previous succes
 
 The displayed frontend version comes from `frontend/package.json` through the Vite `__APP_VERSION__` define. Check the package version before building, then verify the built login, registration, password-recovery, terms, and privacy views all show the expected shared brand and version; a source edit without a matching public entry bundle is not a deployment.
 
-Read the current schema from `/health/ready`; the latest production verification is migration `2026082502`. Existing fulfillment attempts and card reservations remain durable: a `sending` attempt found after restart, or any partial/uncertain send, stays `manual_review`; do not return its reservations to available inventory or mark the order shipped. Only a `prepared` attempt with no possible external side effect can be released.
+Read the current schema from `/health/ready`; the latest production verification is migration `2026091302`. Existing fulfillment attempts and card reservations remain durable: a `sending` attempt found after restart, or any partial/uncertain send, stays `manual_review`; do not return its reservations to available inventory or mark the order shipped. Only a `prepared` attempt with no possible external side effect can be released.
 
 The item-metric scheduler must remain stopped unless at least one account has independently completed three fresh real canaries and a verified adapter is registered. A duplicate or non-increasing `observed_at`, a counter reset, or an out-of-order snapshot does not advance the canary. `metric_adapter_unavailable` is the expected fail-closed response before that external acceptance; it is not evidence that traffic collection ran. Scheduled collection is approximately every four hours, so traffic deltas are observation-window totals between consecutive snapshots. Do not interpret the compatibility `hourly` field as one-hour traffic; use `observation_windows` and its duration metadata.
 
@@ -180,6 +270,14 @@ curl -fsS 'http://127.0.0.1:8091/api/dashboard/summary?range=7days' \
 ```
 
 期望结果是：单日为 `hour`，服务端 `hourly_stats` 允许稀疏；多日为 `day` 并返回 `daily_stats`。界面默认选择“今天”，补零后只画到东八区当前小时，未来小时不展示，未结束小时/日期不参与峰谷和涨跌；历史单日仍保留完整 24 小时。数据不足时洞察显示 `--`。做 15 秒刷新探针时保持一个浏览器页签可见且在线。新付款快照会更新金额、数量、下单时间和明细；`refunding` 保留金额，`refunded` 扣除金额，`refund_cancelled` 恢复金额。后台请求失败时保留最后一次成功汇总，页头显示刷新延迟，不清空生产数据。
+
+### 看板排版、库存与发布收尾
+
+操作和接口以[仪表盘说明](dashboard.md)为准。验收需分别确认首次默认今天、手动七日、运营概览整体（含日期/营收/四指标/趋势/洞察）不被拆分、模块保存与刷新读回、库存来源和断桥提示；不能用图表七个点推断全局默认七日，也不能用编辑器里的排序代替真实页面顺序。保存失败保留编辑；发现回传数组被重排时检查后端标准化函数，不只调整 CSS。
+
+当前完整源、活跃入口与回退统一从 `outputs/frontend-current-release.json` 查起。现场同时核对入口哈希、运行与持久镜像；原子静态叠加允许两种镜像不同，但须有清单证明。后端生效仍需受控激活，不支持把替换磁盘文件当作进程内热更新。
+
+收尾默认只读，复用此前真实布局往返验收记录，不为清理再次保存生产布局。保留现库、失败日志、原资源和当前回退依赖；绝不以执行回退脚本作为“检查”。只做脚本语法和依赖存在性检查，需要检查模式时先读清入口及环境透传规则。候选目录、工作树或旧备份未证明无独有内容前不删除。
 
 ## Environment Variables
 
@@ -269,10 +367,12 @@ Recommended order:
 4. Use “网页二维码（推荐）” first. It creates no browser process. If the platform requests interactive verification, switch to the authenticated server-browser fallback where the UI exposes it, or to the extension on a remote device.
 5. Keep `mobile_scan` verification as a scannable image. Slider, face, SMS, `interactive`, or unknown verification must move to the chosen browser path. Hiding the modal must not turn an unfinished login into success.
 6. Check the account edit modal before enabling scheduled preventive refresh; it defaults to off, is disabled for non-password sources, and should use conservative intervals such as 24 hours or longer.
-7. Use web QR, authenticated server-side Chrome, the separate extension, or a matching manual Cookie. Never update an existing record with a different Cookie `unb`; the API must return HTTP 409 `account_identity_mismatch`.
+7. Use web QR, authenticated server-side Chrome, extension `1.2.4`, or a matching manual Cookie. For manual extension pairing, create one five-minute pairing and submit it once. If the console reports `verification_required`, complete the slider in the official message page opened by the extension and wait for the same pairing to continue; do not generate replacement pairings during that human step. Never update an existing record with a different Cookie `unb`; the API must return HTTP 409 `account_identity_mismatch`.
 
 For a password-account manual-refresh acceptance check, keep the account's scheduled refresh disabled, click start once, and observe the same window through the full human step. It must remain open until the real message Token succeeds, the Cookie and actual browser User-Agent are saved, and one listener replacement finishes. Then observe processes and status for at least 15 minutes: there must be no later browser, validation popup, scheduled refresh, or immediate item-detail Playwright session. Active duplicate requests return the current status instead of queuing work.
 8. Do not delete the account to re-login, because deletion removes account-linked configuration and knowledge.
+
+For extension troubleshooting, poll `GET /api/browser-extension/pairings/{pairing_id}` rather than repeatedly calling the platform. `verification_required` is active until the original five-minute expiry. Confirm the installed manifest is `1.2.4`, the official message tab belongs to the same Chrome/Edge profile and Cookie Store, and the console keeps the original pairing text. Recreate the pairing only after `expired` or another terminal failure. A green homepage login is not sufficient evidence; success still requires a real message Token, matching `unb`, persistence, and listener handoff.
 
 Cloud, overseas, or datacenter IPs can trigger Xianyu/Alibaba risk control. Local binding or a trusted domestic host is generally more reliable than a free ephemeral runtime.
 

@@ -1,6 +1,8 @@
 import os
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
+
+import httpx
 
 from utils.browser_runtime import (
     chromium_runtime_options,
@@ -143,6 +145,47 @@ class ProxyConfigTests(unittest.TestCase):
             result = probe_proxy_egress("http://u:p@h:9")
         self.assertFalse(result["ok"])
         self.assertEqual(result["status"], "error")
+
+    def test_probe_egress_retries_cold_tunnel_drop_with_backoff(self):
+        # 隧道空闲后掐首个 CONNECT 属瞬时故障，退避后换新连接重试即通，
+        # 不应让 L3 保活/手动续签被一次冷隧道误判成 proxy_unhealthy。
+        ok_client = MagicMock()
+        ok_client.__enter__.return_value.get.return_value = MagicMock(text="当前 IP：203.0.113.7")
+        with patch(
+            "httpx.Client",
+            side_effect=[httpx.ReadError("synthetic idle tunnel drop"), ok_client],
+        ) as fake_client, patch("utils.browser_runtime.time.sleep") as fake_sleep:
+            result = probe_proxy_egress("http://u:p@h:9", ip_echo_url="https://echo.test")
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["ip"], "203.0.113.7")
+        self.assertEqual(fake_client.call_count, 2)
+        self.assertEqual(fake_sleep.call_args_list, [call(0.5)])
+
+    def test_probe_egress_gives_up_after_three_transport_attempts(self):
+        with patch(
+            "httpx.Client", side_effect=httpx.ReadError("synthetic drop")
+        ) as fake_client, patch("utils.browser_runtime.time.sleep") as fake_sleep:
+            result = probe_proxy_egress("http://u:p@h:9", ip_echo_url="https://echo.test")
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["status"], "error")
+        self.assertEqual(result["error"], "ReadError")
+        self.assertEqual(fake_client.call_count, 3)
+        self.assertEqual(fake_sleep.call_count, 2)
+
+    def test_probe_egress_does_not_retry_timeouts_or_unexpected_errors(self):
+        # 超时已烧掉整个 timeout 预算，重试只会把预检翻倍卡住；非传输异常照旧立即返回。
+        for error in (httpx.ReadTimeout("synthetic timeout"), RuntimeError("boom")):
+            with self.subTest(error=type(error).__name__):
+                with patch("httpx.Client", side_effect=error) as fake_client, patch(
+                    "utils.browser_runtime.time.sleep"
+                ) as fake_sleep:
+                    result = probe_proxy_egress(
+                        "http://u:p@h:9", ip_echo_url="https://echo.test"
+                    )
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["status"], "error")
+                self.assertEqual(fake_client.call_count, 1)
+                fake_sleep.assert_not_called()
 
 
 if __name__ == "__main__":

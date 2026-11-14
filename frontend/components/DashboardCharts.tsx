@@ -10,7 +10,7 @@ import {
   YAxis,
 } from 'recharts';
 import { Flame, Layers, TrendingDown, TrendingUp } from 'lucide-react';
-import type { Order, OrderAnalytics } from '../types';
+import type { DashboardCardId, Order, OrderAnalytics } from '../types';
 import {
   ContributionList,
   DonutMix,
@@ -273,7 +273,8 @@ const DashboardCharts: React.FC<{
   /** 参与统计的订单明细（客单价分布/买家构成在前端聚合） */
   orders?: Order[];
   ordersLoading?: boolean;
-}> = ({ analytics, itemNames, previous, orders = [], ordersLoading = false }) => {
+  visibleCards?: ReadonlySet<DashboardCardId>;
+}> = ({ analytics, itemNames, previous, orders = [], ordersLoading = false, visibleCards = new Set(['product_performance', 'buyer_behavior', 'account_contribution'] as DashboardCardId[]) }) => {
   const itemStats = analytics.item_stats || [];
   const [itemSort, setItemSort] = useState<ItemSortMode>('amount');
 
@@ -353,7 +354,7 @@ const DashboardCharts: React.FC<{
           <h3 className="text-base font-extrabold text-gray-900">订单与商品</h3>
         </div>
         <div className="grid grid-cols-1 gap-x-10 gap-y-8 lg:grid-cols-2">
-          <div className="lg:row-span-2" data-testid="item-rank-panel">
+          {visibleCards.has('product_performance') && <div className="lg:row-span-2" data-testid="item-rank-panel">
             <div className="flex items-start justify-between gap-3">
               <PanelTitle
                 title="商品成交榜"
@@ -376,15 +377,15 @@ const DashboardCharts: React.FC<{
               </div>
             </div>
             <RankList rows={rankRows} emptyText="暂无数据" />
-          </div>
-          <div>
+          </div>}
+          {visibleCards.has('product_performance') && <div>
             <PanelTitle
               title="客单价分布"
               sub={`按订单实付金额分桶${priceBins.excluded > 0 ? ` · ${priceBins.excluded} 笔金额缺失未计入` : ''}`}
             />
             {ordersPending ? loadingPlaceholder : <Histogram bins={priceBins.bins} emptyText="暂无订单明细" />}
-          </div>
-          <div>
+          </div>}
+          {visibleCards.has('buyer_behavior') && <div>
             <PanelTitle title="买家构成" sub="所选周期内下单 ≥ 2 次计为复购" />
             {ordersPending ? loadingPlaceholder : (
               <DonutMix
@@ -398,11 +399,11 @@ const DashboardCharts: React.FC<{
                 emptyText="暂无买家数据"
               />
             )}
-          </div>
-          <div>
+          </div>}
+          {visibleCards.has('account_contribution') && <div>
             <PanelTitle title="账号贡献" sub="按销售额降序 · 前 6" />
             <ContributionList rows={accountRows} emptyText="暂无账号成交数据" />
-          </div>
+          </div>}
           <div>
             <PanelTitle title="订单状态分布" sub="按订单量统计 · 退款完成订单已扣除" />
             <ShareBars rows={statusRows} emptyText="暂无数据" labelWidthClass="w-16" />
@@ -410,7 +411,7 @@ const DashboardCharts: React.FC<{
         </div>
       </section>
 
-      <section className={`${PANEL_CLASS} p-6`} data-testid="hot-items-panel">
+      {visibleCards.has('product_performance') && <div className="mt-6 border-t border-gray-100 pt-6" data-testid="hot-items-panel">
         <div className="mb-4 flex flex-wrap items-center gap-2">
           <Flame className="h-5 w-5 text-gray-400" />
           <h3 className="text-base font-extrabold text-gray-900">成交爆品榜</h3>
@@ -457,7 +458,7 @@ const DashboardCharts: React.FC<{
             </table>
           </div>
         )}
-      </section>
+      </div>}
     </div>
   );
 };

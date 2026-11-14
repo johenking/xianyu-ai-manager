@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 import hashlib
+import inspect
 import os
 import time
-from typing import Any, Dict
+from typing import Any, AsyncIterator, Awaitable, Callable, Dict
 
 from loguru import logger
 
@@ -111,6 +113,11 @@ BUYER_FANOUT_COOLDOWN_SECONDS = max(
 )
 BUYER_FANOUT_MAX_ORDERS = 5
 
+# Account-local delivery scans are independent, but an unconstrained gather can
+# turn one poll into a burst across every configured seller account.  Keep the
+# same conservative cross-account cap used by platform discovery.
+ACCOUNT_DISPATCH_CONCURRENCY = 3
+
 
 class InviteBridgePoller:
     def __init__(self) -> None:
@@ -126,6 +133,32 @@ class InviteBridgePoller:
         self._ship_drift: dict[tuple[str, str], dict[str, Any]] = {}
         self._last_ship_reconcile_at = 0.0
         self._last_buyer_fanout: dict[tuple[str, str], float] = {}
+        self._dispatch_semaphore = asyncio.Semaphore(ACCOUNT_DISPATCH_CONCURRENCY)
+        self._account_dispatch_locks: dict[str, asyncio.Lock] = {}
+        self._account_dispatch_users: dict[str, int] = {}
+
+    @asynccontextmanager
+    async def _account_dispatch_guard(self, cookie_id: str) -> AsyncIterator[None]:
+        """Serialize one account and reclaim its lock only after all waiters leave."""
+        cookie_key = str(cookie_id)
+        lock = self._account_dispatch_locks.get(cookie_key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._account_dispatch_locks[cookie_key] = lock
+        self._account_dispatch_users[cookie_key] = (
+            self._account_dispatch_users.get(cookie_key, 0) + 1
+        )
+        try:
+            async with lock:
+                yield
+        finally:
+            remaining = self._account_dispatch_users.get(cookie_key, 1) - 1
+            if remaining > 0:
+                self._account_dispatch_users[cookie_key] = remaining
+            else:
+                self._account_dispatch_users.pop(cookie_key, None)
+                if self._account_dispatch_locks.get(cookie_key) is lock:
+                    self._account_dispatch_locks.pop(cookie_key, None)
 
     def _note_reauth_skip(self, cookie_id: str, where: str, detail: str = "") -> None:
         """记录一次 skipped_reauth 跳过：短期保留逐轮 INFO，超阈值后降噪并升级告警。
@@ -278,7 +311,11 @@ class InviteBridgePoller:
         )
         return True
 
-    async def _discover_platform_orders(self) -> None:
+    async def _discover_platform_orders(
+        self,
+        *,
+        on_account_ready: Callable[[str], Awaitable[int]] | None = None,
+    ) -> int:
         """Reconcile platform truth before scanning local pending_ship rows."""
         discovery_interval = max(
             15.0,
@@ -286,19 +323,20 @@ class InviteBridgePoller:
         )
         accounts = db_manager.get_all_cookies()
         # ponytail: fixed cross-account cap avoids a request burst; tune only with rate-limit evidence.
-        semaphore = asyncio.Semaphore(3)
+        semaphore = asyncio.Semaphore(ACCOUNT_DISPATCH_CONCURRENCY)
         discovery_started = time.perf_counter()
 
-        async def discover_account(cookie_id: str, cookie_string: str) -> None:
+        async def discover_account(cookie_id: str, cookie_string: str) -> int:
             if not _allowed_item_ids(cookie_id):
-                return
+                return 0
             if _order_requests_blocked(cookie_id):
                 self._note_reauth_skip(cookie_id, "平台订单发现")
-                return
+                return 0
             if time.time() - self._last_discovery_at.get(cookie_id, 0.0) < discovery_interval:
-                return
+                return 0
 
             async with semaphore:
+                dispatched = 0
                 lock_wait_ms = 0.0
                 lock_hold_ms = 0.0
                 platform_discovery_ms = 0.0
@@ -329,19 +367,19 @@ class InviteBridgePoller:
                             _opaque_ref(cookie_id),
                             _exception_summary(exc),
                         )
-                        return
+                        return 0
 
                     if not discovery.get("success"):
                         if discovery.get("error_code") == "session_expired":
                             mark_order_session_expired(db_manager, cookie_id)
                             self._note_reauth_skip(cookie_id, "平台订单发现")
-                            return
+                            return 0
                         logger.warning(
                             "邀请桥平台订单发现失败: account_ref={} error_code={}",
                             _opaque_ref(cookie_id),
                             discovery.get("error_code") or "unknown",
                         )
-                        return
+                        return 0
                     staged = 0
                     for discovered in discovery.get("orders") or []:
                         item_id = str(discovered.get("item_id") or "")
@@ -414,6 +452,22 @@ class InviteBridgePoller:
                             staged += 1
                     if staged:
                         logger.info("邀请桥平台订单已补入本地: staged={}", staged)
+                        if on_account_ready is not None:
+                            try:
+                                # The account order-sync lock was released above.
+                                # Dispatch now, while this account still owns one
+                                # bounded discovery slot, so a slow peer account
+                                # cannot delay a newly staged confirmation event.
+                                dispatched = int(
+                                    await on_account_ready(cookie_id) or 0
+                                )
+                            except Exception as exc:
+                                logger.warning(
+                                    "邀请桥平台订单发现后派发失败: account_ref={} {}",
+                                    _opaque_ref(cookie_id),
+                                    _exception_summary(exc),
+                                )
+                    return dispatched
                 except Exception as exc:
                     logger.warning(
                         "邀请桥平台订单发现异常: account_ref={} {}",
@@ -431,7 +485,7 @@ class InviteBridgePoller:
                     # 以本次发现完成为基准，避免慢轮询在下一轮立刻重复全量发现。
                     self._last_discovery_at[cookie_id] = time.time()
 
-        await asyncio.gather(
+        results = await asyncio.gather(
             *(
                 discover_account(str(cookie_id), str(cookie_string or ""))
                 for cookie_id, cookie_string in accounts.items()
@@ -442,6 +496,7 @@ class InviteBridgePoller:
             len(accounts),
             (time.perf_counter() - discovery_started) * 1000,
         )
+        return sum(int(value or 0) for value in results)
 
     def _note_ship_drift(
         self,
@@ -782,6 +837,31 @@ class InviteBridgePoller:
         chat_id: str,
         payment_check: Dict[str, Any],
     ) -> int:
+        """Serialize one-account handoff without coupling it to discovery I/O."""
+        cookie_key = str(cookie_id or "").strip()
+        if not cookie_key:
+            return 0
+        async with self._account_dispatch_guard(cookie_key):
+            async with self._dispatch_semaphore:
+                return await self._scan_trusted_order_unlocked(
+                    cookie_id=cookie_key,
+                    order_id=order_id,
+                    item_id=item_id,
+                    buyer_id=buyer_id,
+                    chat_id=chat_id,
+                    payment_check=payment_check,
+                )
+
+    async def _scan_trusted_order_unlocked(
+        self,
+        *,
+        cookie_id: str,
+        order_id: str,
+        item_id: str,
+        buyer_id: str,
+        chat_id: str,
+        payment_check: Dict[str, Any],
+    ) -> int:
         """Send one already-verified order without entering the batch scanner."""
         cookie_id = str(cookie_id or "").strip()
         order_id = str(order_id or "").strip()
@@ -901,6 +981,190 @@ class InviteBridgePoller:
         record_delivery_stage(order_id, cookie_id, STAGE_HANDOFF)
         return 1
 
+    async def _scan_account_pending_unlocked(
+        self,
+        cookie_id: str,
+        trusted_order_ids: set[str],
+    ) -> int:
+        sent = 0
+        account_ref = _opaque_ref(cookie_id)
+        if _order_requests_blocked(cookie_id):
+            self._note_reauth_skip(cookie_id, "待发货扫描")
+            return 0
+        self._clear_reauth_skip(cookie_id)
+        allowed_item_ids = _allowed_item_ids(cookie_id)
+        for candidate in db_manager.get_orders_by_cookie(cookie_id, limit=200):
+            candidate_status = str(
+                candidate.get("order_status") or candidate.get("status") or ""
+            )
+            if candidate_status not in {"pending_ship", "shipped", "completed"}:
+                continue
+            order_id = str(candidate.get("order_id") or "")
+            if not order_id:
+                continue
+            if trusted_order_ids and order_id not in trusted_order_ids:
+                continue
+            detail = db_manager.get_order_by_id(order_id)
+            if not detail:
+                logger.warning(
+                    "邀请桥待发货订单跳过: order_ref={} account_ref={} reason=detail_missing",
+                    _opaque_ref(order_id),
+                    account_ref,
+                )
+                continue
+            item_id = str(detail.get("item_id") or "")
+            if item_id not in allowed_item_ids:
+                continue
+            if candidate_status in {"shipped", "completed"}:
+                parsed_time = parse_order_time_utc(detail.get("created_at"))
+                order_epoch = detail.get("ordered_at_utc") or parsed_time[0]
+                if order_epoch is None or float(order_epoch) < time.time() - 7 * 86400:
+                    continue
+                paid_amount_fen = (
+                    parse_amount_fen(detail.get("amount"))
+                    if detail.get("paid_amount_fen") is None
+                    else None
+                )
+                ordered_at = (
+                    parsed_time if detail.get("ordered_at_utc") is None else None
+                )
+                if paid_amount_fen is not None or (
+                    ordered_at is not None and ordered_at[0] is not None
+                ):
+                    db_manager.apply_order_sync_update(
+                        order_id=order_id,
+                        cookie_id=cookie_id,
+                        incoming_status=candidate_status,
+                        status_source=str(
+                            detail.get("status_source") or "order_list"
+                        ),
+                        ordered_at=ordered_at,
+                        paid_amount_fen=paid_amount_fen,
+                    )
+                continue
+            event_id = "xianyu:" + hashlib.sha256(
+                f"{cookie_id}:{order_id}:paid".encode("utf-8")
+            ).hexdigest()
+            if event_id in self._seen:
+                continue
+            if detail.get("system_shipped"):
+                logger.warning(
+                    "邀请桥待发货订单跳过: order_ref={} account_ref={} reason=system_shipped",
+                    _opaque_ref(order_id),
+                    account_ref,
+                )
+                continue
+            buyer_id = str(detail.get("buyer_id") or "")
+            chat_id = self._chat_reference(
+                cookie_id,
+                order_id,
+                buyer_id,
+                str(detail.get("chat_id") or ""),
+            )
+            if not buyer_id or not chat_id:
+                logger.warning(
+                    "邀请桥待发货订单跳过: order_ref={} account_ref={} reason=identity_missing",
+                    _opaque_ref(order_id),
+                    account_ref,
+                )
+                continue
+            from XianyuAutoAsync import XianyuLive
+            try:
+                if _message_operation_exists(order_id, cookie_id):
+                    self._seen.add(event_id)
+                    logger.info(
+                        "邀请桥已有下游消息操作，跳过订单事件重投: order_ref={} account_ref={}",
+                        _opaque_ref(order_id),
+                        account_ref,
+                    )
+                    continue
+                live_instance = XianyuLive.get_instance(cookie_id)
+                if not live_instance or not live_instance.ws or live_instance.ws.closed:
+                    logger.warning(
+                        "邀请桥待发货订单跳过: order_ref={} account_ref={} reason=listener_unavailable",
+                        _opaque_ref(order_id),
+                        account_ref,
+                    )
+                    continue
+                if order_id in trusted_order_ids:
+                    payment_check = {"allowed": True}
+                else:
+                    payment_check = await live_instance._verify_paid_order_for_delivery(
+                        order_id=order_id,
+                        item_id=item_id,
+                        buyer_id=buyer_id,
+                    )
+                if not payment_check.get("allowed"):
+                    logger.warning(
+                        "邀请桥待发货订单跳过: order_ref={} account_ref={} reason=payment_unconfirmed status={} error_code={}",
+                        _opaque_ref(order_id),
+                        account_ref,
+                        str(payment_check.get("status") or "unknown")[:40],
+                        str(payment_check.get("error_code") or "unknown")[:40],
+                    )
+                    continue
+                amount_cents = parse_amount_fen(detail.get("amount"))
+                if amount_cents is None:
+                    logger.warning(
+                        "邀请桥待发货订单跳过: order_ref={} account_ref={} reason=amount_missing",
+                        _opaque_ref(order_id),
+                        account_ref,
+                    )
+                    continue
+                payload: Dict[str, Any] = {
+                    "schemaVersion": "1",
+                    "eventId": event_id,
+                    "orderId": order_id,
+                    "cookieId": cookie_id,
+                    "chatId": chat_id,
+                    "toUserId": buyer_id,
+                    "itemId": item_id,
+                    "sku": item_id,
+                    "productName": str(detail.get("item_title") or detail.get("spec_value") or "Codex invitation"),
+                    "amountCents": int(amount_cents),
+                    "quantity": max(1, int(detail.get("quantity") or 1)),
+                    "platformStatus": "pending_ship",
+                    "observedAt": str(detail.get("status_synced_at") or detail.get("updated_at") or ""),
+                }
+                await _send_order_event_to_invite(payload)
+                self._seen.add(event_id)
+                record_delivery_stage(order_id, cookie_id, STAGE_HANDOFF)
+                sent += 1
+            except Exception as exc:
+                logger.warning(
+                    "邀请桥单笔订单处理失败: order_ref={} {}",
+                    _opaque_ref(order_id),
+                    _exception_summary(exc),
+                )
+        return sent
+
+    async def _scan_accounts_pending(
+        self,
+        account_ids: list[str],
+        trusted_order_ids: set[str],
+    ) -> int:
+        """Dispatch independent seller accounts with a fixed cross-account cap."""
+        async def scan_account(cookie_id: str) -> int:
+            async with self._account_dispatch_guard(cookie_id):
+                async with self._dispatch_semaphore:
+                    try:
+                        return await self._scan_account_pending_unlocked(
+                            cookie_id,
+                            trusted_order_ids,
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "邀请桥账号待发货扫描失败: account_ref={} {}",
+                            _opaque_ref(cookie_id),
+                            _exception_summary(exc),
+                        )
+                        return 0
+
+        if not account_ids:
+            return 0
+        results = await asyncio.gather(*(scan_account(cookie_id) for cookie_id in account_ids))
+        return sum(results)
+
     async def _scan_once_unlocked(
         self,
         *,
@@ -913,162 +1177,65 @@ class InviteBridgePoller:
             for order_id in (trusted_order_ids or set())
             if str(order_id).strip()
         }
+        account_ids = [str(cookie_id) for cookie_id in db_manager.get_all_cookies()]
+        local_dispatch_task = asyncio.create_task(
+            self._scan_accounts_pending(account_ids, trusted_order_ids),
+            name="invite-local-pending-dispatch",
+        )
+        discovery_task: asyncio.Task[int] | None = None
         if discover:
-            await self._discover_platform_orders()
+            async def dispatch_discovered_account(cookie_id: str) -> int:
+                return await self._scan_accounts_pending(
+                    [str(cookie_id)],
+                    trusted_order_ids,
+                )
+
+            discovery_call = self._discover_platform_orders
+            supports_ready_callback = "on_account_ready" in inspect.signature(
+                discovery_call
+            ).parameters
+            if supports_ready_callback:
+                discovery_task = asyncio.create_task(
+                    discovery_call(on_account_ready=dispatch_discovered_account),
+                    name="invite-platform-discovery",
+                )
+            else:
+                async def discover_then_dispatch() -> int:
+                    # Compatibility for test doubles / legacy overrides that
+                    # still expose the old zero-argument private method.
+                    await discovery_call()
+                    return await self._scan_accounts_pending(
+                        account_ids,
+                        trusted_order_ids,
+                    )
+
+                discovery_task = asyncio.create_task(
+                    discover_then_dispatch(),
+                    name="invite-platform-discovery-legacy",
+                )
+
+        round_tasks = [local_dispatch_task]
+        if discovery_task is not None:
+            round_tasks.append(discovery_task)
+        try:
+            results = await asyncio.gather(*round_tasks)
+            sent += sum(int(result or 0) for result in results)
+        finally:
+            # If scan_once is cancelled or either branch unexpectedly fails,
+            # no local/discovery child may outlive this polling round. Cancelling
+            # the local branch also unwinds account guards and semaphore slots.
+            for task in round_tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*round_tasks, return_exceptions=True)
+
+        if discover:
+            # Reconciliation is intentionally last: it is low-frequency repair
+            # I/O and must never sit in front of confirmation dispatch.
             try:
                 await self._reconcile_shipped_drift()
             except Exception as exc:
                 logger.warning("邀请桥对账重发器异常: {}", _exception_summary(exc))
-        for cookie_id in db_manager.get_all_cookies():
-            account_ref = _opaque_ref(cookie_id)
-            if _order_requests_blocked(str(cookie_id)):
-                self._note_reauth_skip(str(cookie_id), "待发货扫描")
-                continue
-            self._clear_reauth_skip(str(cookie_id))
-            allowed_item_ids = _allowed_item_ids(str(cookie_id))
-            for candidate in db_manager.get_orders_by_cookie(cookie_id, limit=200):
-                candidate_status = str(
-                    candidate.get("order_status") or candidate.get("status") or ""
-                )
-                if candidate_status not in {"pending_ship", "shipped", "completed"}:
-                    continue
-                order_id = str(candidate.get("order_id") or "")
-                if not order_id:
-                    continue
-                if trusted_order_ids and order_id not in trusted_order_ids:
-                    continue
-                detail = db_manager.get_order_by_id(order_id)
-                if not detail:
-                    logger.warning(
-                        "邀请桥待发货订单跳过: order_ref={} account_ref={} reason=detail_missing",
-                        _opaque_ref(order_id),
-                        account_ref,
-                    )
-                    continue
-                item_id = str(detail.get("item_id") or "")
-                if item_id not in allowed_item_ids:
-                    continue
-                if candidate_status in {"shipped", "completed"}:
-                    parsed_time = parse_order_time_utc(detail.get("created_at"))
-                    order_epoch = detail.get("ordered_at_utc") or parsed_time[0]
-                    if order_epoch is None or float(order_epoch) < time.time() - 7 * 86400:
-                        continue
-                    paid_amount_fen = (
-                        parse_amount_fen(detail.get("amount"))
-                        if detail.get("paid_amount_fen") is None
-                        else None
-                    )
-                    ordered_at = (
-                        parsed_time if detail.get("ordered_at_utc") is None else None
-                    )
-                    if paid_amount_fen is not None or (
-                        ordered_at is not None and ordered_at[0] is not None
-                    ):
-                        db_manager.apply_order_sync_update(
-                            order_id=order_id,
-                            cookie_id=str(cookie_id),
-                            incoming_status=candidate_status,
-                            status_source=str(
-                                detail.get("status_source") or "order_list"
-                            ),
-                            ordered_at=ordered_at,
-                            paid_amount_fen=paid_amount_fen,
-                        )
-                    continue
-                event_id = "xianyu:" + hashlib.sha256(
-                    f"{cookie_id}:{order_id}:paid".encode("utf-8")
-                ).hexdigest()
-                if event_id in self._seen:
-                    continue
-                if detail.get("system_shipped"):
-                    logger.warning(
-                        "邀请桥待发货订单跳过: order_ref={} account_ref={} reason=system_shipped",
-                        _opaque_ref(order_id),
-                        account_ref,
-                    )
-                    continue
-                buyer_id = str(detail.get("buyer_id") or "")
-                chat_id = self._chat_reference(
-                    str(cookie_id),
-                    order_id,
-                    buyer_id,
-                    str(detail.get("chat_id") or ""),
-                )
-                if not buyer_id or not chat_id:
-                    logger.warning(
-                        "邀请桥待发货订单跳过: order_ref={} account_ref={} reason=identity_missing",
-                        _opaque_ref(order_id),
-                        account_ref,
-                    )
-                    continue
-                from XianyuAutoAsync import XianyuLive
-                try:
-                    if _message_operation_exists(order_id, str(cookie_id)):
-                        self._seen.add(event_id)
-                        logger.info(
-                            "邀请桥已有下游消息操作，跳过订单事件重投: order_ref={} account_ref={}",
-                            _opaque_ref(order_id),
-                            account_ref,
-                        )
-                        continue
-                    live_instance = XianyuLive.get_instance(str(cookie_id))
-                    if not live_instance or not live_instance.ws or live_instance.ws.closed:
-                        logger.warning(
-                            "邀请桥待发货订单跳过: order_ref={} account_ref={} reason=listener_unavailable",
-                            _opaque_ref(order_id),
-                            account_ref,
-                        )
-                        continue
-                    if order_id in trusted_order_ids:
-                        payment_check = {"allowed": True}
-                    else:
-                        payment_check = await live_instance._verify_paid_order_for_delivery(
-                            order_id=order_id,
-                            item_id=item_id,
-                            buyer_id=buyer_id,
-                        )
-                    if not payment_check.get("allowed"):
-                        logger.warning(
-                            "邀请桥待发货订单跳过: order_ref={} account_ref={} reason=payment_unconfirmed status={} error_code={}",
-                            _opaque_ref(order_id),
-                            account_ref,
-                            str(payment_check.get("status") or "unknown")[:40],
-                            str(payment_check.get("error_code") or "unknown")[:40],
-                        )
-                        continue
-                    amount_cents = parse_amount_fen(detail.get("amount"))
-                    if amount_cents is None:
-                        logger.warning(
-                            "邀请桥待发货订单跳过: order_ref={} account_ref={} reason=amount_missing",
-                            _opaque_ref(order_id),
-                            account_ref,
-                        )
-                        continue
-                    payload: Dict[str, Any] = {
-                        "schemaVersion": "1",
-                        "eventId": event_id,
-                        "orderId": order_id,
-                        "cookieId": str(cookie_id),
-                        "chatId": chat_id,
-                        "toUserId": buyer_id,
-                        "itemId": item_id,
-                        "sku": item_id,
-                        "productName": str(detail.get("item_title") or detail.get("spec_value") or "Codex invitation"),
-                        "amountCents": int(amount_cents),
-                        "quantity": max(1, int(detail.get("quantity") or 1)),
-                        "platformStatus": "pending_ship",
-                        "observedAt": str(detail.get("status_synced_at") or detail.get("updated_at") or ""),
-                    }
-                    await _send_order_event_to_invite(payload)
-                    self._seen.add(event_id)
-                    record_delivery_stage(order_id, str(cookie_id), STAGE_HANDOFF)
-                    sent += 1
-                except Exception as exc:
-                    logger.warning(
-                        "邀请桥单笔订单处理失败: order_ref={} {}",
-                        _opaque_ref(order_id),
-                        _exception_summary(exc),
-                    )
         if len(self._seen) > 10_000:
             self._seen = set(list(self._seen)[-5_000:])
         return sent

@@ -7,6 +7,7 @@ merged response cookies; callers decide whether persistence is appropriate.
 
 from __future__ import annotations
 
+import asyncio
 import os
 import platform
 import plistlib
@@ -64,14 +65,16 @@ _TOKEN_EXPIRED_MARKERS = (
 _ALLOWED_VERIFICATION_HOSTS = ("goofish.com", "taobao.com")
 _H5_API_HOST_OK_CACHE: dict[str, bool] = {}
 
-# 隧道代理空闲一段时间后会掐掉下一个 CONNECT，换新连接立刻重试即通；
-# 超时不在此列——它已经烧掉整个 timeout 预算，重试只会让探测翻倍卡住。
+# 隧道代理空闲一段时间后会掐掉下一个 CONNECT，换新连接重试即通；但背靠背重试会与
+# 首次尝试一起落进隧道刚被掐的同一瞬间（生产失败中位 0.15s = 两次合计），重试前必须
+# 退避片刻。超时不在此列——它已经烧掉整个 timeout 预算，重试只会让探测翻倍卡住。
 _TRANSPORT_RETRYABLE_ERRORS = (
     httpx.NetworkError,
     httpx.ProxyError,
     httpx.RemoteProtocolError,
 )
-_TRANSPORT_ATTEMPTS = 2
+_TRANSPORT_ATTEMPTS = 3
+_TRANSPORT_RETRY_BACKOFF_SECONDS = 0.5
 
 
 @dataclass
@@ -515,6 +518,7 @@ def probe_message_session_sync(
         except _TRANSPORT_RETRYABLE_ERRORS:
             if attempt + 1 >= _TRANSPORT_ATTEMPTS:
                 break
+            time.sleep(_TRANSPORT_RETRY_BACKOFF_SECONDS)
         except Exception:
             break
     return SessionProbeResult(
@@ -563,6 +567,7 @@ async def probe_message_session_async(
         except _TRANSPORT_RETRYABLE_ERRORS:
             if attempt + 1 >= _TRANSPORT_ATTEMPTS:
                 break
+            await asyncio.sleep(_TRANSPORT_RETRY_BACKOFF_SECONDS)
         except Exception:
             break
     return SessionProbeResult(

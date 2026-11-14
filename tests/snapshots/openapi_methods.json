@@ -42,6 +42,30 @@
   "/admin/users/{user_id}": [
     "DELETE"
   ],
+  "/ai-faq/{cookie_id}": [
+    "GET"
+  ],
+  "/ai-faq/{cookie_id}/batch": [
+    "POST"
+  ],
+  "/ai-faq/{cookie_id}/copy": [
+    "POST"
+  ],
+  "/ai-faq/{cookie_id}/import": [
+    "POST"
+  ],
+  "/ai-faq/{cookie_id}/import-from": [
+    "POST"
+  ],
+  "/ai-faq/{cookie_id}/{entry_id}": [
+    "PUT"
+  ],
+  "/ai-faq/{cookie_id}/{entry_id}/publish": [
+    "POST"
+  ],
+  "/ai-faq/{cookie_id}/{entry_id}/reject": [
+    "POST"
+  ],
   "/ai-item-knowledge/{cookie_id}/{item_id}": [
     "GET"
   ],
@@ -65,6 +89,39 @@
   ],
   "/ai-item-knowledge/{cookie_id}/{item_id}/versions": [
     "GET"
+  ],
+  "/ai-reply-feedback": [
+    "POST"
+  ],
+  "/ai-reply-feedback/candidates": [
+    "GET"
+  ],
+  "/ai-reply-feedback/candidates/{candidate_id}": [
+    "GET"
+  ],
+  "/ai-reply-feedback/candidates/{candidate_id}/evaluations": [
+    "POST"
+  ],
+  "/ai-reply-feedback/candidates/{candidate_id}/faq-draft": [
+    "POST"
+  ],
+  "/ai-reply-feedback/candidates/{candidate_id}/publish": [
+    "POST"
+  ],
+  "/ai-reply-feedback/candidates/{candidate_id}/review": [
+    "POST"
+  ],
+  "/ai-reply-feedback/items/{feedback_id}": [
+    "GET"
+  ],
+  "/ai-reply-feedback/recent-replies": [
+    "GET"
+  ],
+  "/ai-reply-feedback/versions": [
+    "GET"
+  ],
+  "/ai-reply-feedback/versions/{version_id}/rollback": [
+    "POST"
   ],
   "/ai-reply-lab/reply/{cookie_id}": [
     "POST"
@@ -186,6 +243,9 @@
   ],
   "/api/auth/captcha": [
     "POST"
+  ],
+  "/api/ai-replies/processing": [
+    "GET"
   ],
   "/api/auth/email-code": [
     "POST"
@@ -325,6 +385,53 @@
     "POST"
   ],
   "/api/settings/verify/{section}": [
+    "POST"
+  ],
+  "/api/settlements/accounts/{account_id}/assignment": [
+    "PUT"
+  ],
+  "/api/settlements/accounts/{account_id}/periods/preview": [
+    "POST"
+  ],
+  "/api/settlements/accounts/{account_id}/schedule": [
+    "PUT"
+  ],
+  "/api/settlements/bootstrap": [
+    "GET"
+  ],
+  "/api/settlements/partners/summary": [
+    "GET"
+  ],
+  "/api/settlements/periods": [
+    "GET",
+    "POST"
+  ],
+  "/api/settlements/periods/{bill_id}": [
+    "GET",
+    "PUT"
+  ],
+  "/api/settlements/periods/{bill_id}/confirm": [
+    "POST"
+  ],
+  "/api/settlements/periods/{bill_id}/receipts": [
+    "POST"
+  ],
+  "/api/settlements/periods/{bill_id}/receipts/{receipt_id}/void": [
+    "POST"
+  ],
+  "/api/settlements/periods/{bill_id}/source-diff": [
+    "GET"
+  ],
+  "/api/settlements/periods/{bill_id}/void": [
+    "POST"
+  ],
+  "/api/settlements/rules": [
+    "POST"
+  ],
+  "/api/settlements/rules/{rule_template_id}": [
+    "PUT"
+  ],
+  "/api/settlements/transfers": [
     "POST"
   ],
   "/backup/export": [
@@ -646,6 +753,33 @@
     "POST"
   ],
   "/send-verification-code": [
+    "POST"
+  ],
+  "/support/accounts/{cookie_id}/notifications": [
+    "GET",
+    "PUT"
+  ],
+  "/support/accounts/{cookie_id}/notifications/{channel_id}": [
+    "DELETE"
+  ],
+  "/support/channels": [
+    "GET",
+    "POST"
+  ],
+  "/support/channels/{channel_id}": [
+    "PUT"
+  ],
+  "/support/channels/{channel_id}/test": [
+    "POST"
+  ],
+  "/support/receipts/{receipt_id}/confirm": [
+    "POST"
+  ],
+  "/support/tasks": [
+    "GET"
+  ],
+  "/support/tasks/{task_id}": [
+    "GET",
     "POST"
   ],
   "/system-settings": [

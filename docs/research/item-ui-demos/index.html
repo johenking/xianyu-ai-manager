@@ -1,0 +1,879 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>商品界面优化 · 方案 Demo 展厅</title>
+<style>
+:root{
+  --bg:#F4F5F7; --card:#fff; --brand:#FFE815; --brand-deep:#FFD600;
+  --ink:#111827; --muted:#6b7280; --faint:#9ca3af; --line:#eef0f3;
+  --green:#16a34a; --green-bg:#dcfce7; --yellow-bg:#fef9c3; --yellow-ink:#854d0e;
+}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0}
+body{
+  font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Helvetica Neue",Arial,sans-serif;
+  background:#eceef1; color:var(--ink); -webkit-font-smoothing:antialiased;
+}
+button{font-family:inherit}
+.shell{display:flex;min-height:100vh;align-items:flex-start}
+
+/* ---------- 左侧导航 ---------- */
+.nav{
+  width:276px;flex:0 0 276px;background:#fff;border-right:1px solid #e5e7eb;
+  padding:22px 16px 40px;position:sticky;top:0;max-height:100vh;overflow:auto;
+}
+.nav h1{font-size:16px;margin:0 0 4px;font-weight:800}
+.nav .sub{font-size:12px;color:var(--muted);line-height:1.6;margin-bottom:18px}
+.nav-group{margin-bottom:18px}
+.nav-group > .g-title{font-size:12px;font-weight:800;color:var(--faint);letter-spacing:.04em;margin:0 0 8px;padding-left:8px}
+.nav-item{
+  display:block;width:100%;text-align:left;border:0;background:transparent;cursor:pointer;
+  padding:9px 10px;border-radius:10px;font-size:13px;color:#374151;line-height:1.45;margin-bottom:2px;
+}
+.nav-item:hover{background:#f3f4f6}
+.nav-item.active{background:var(--ink);color:#fff;font-weight:700}
+.nav-item .tag{
+  display:inline-block;margin-left:6px;font-size:10px;font-weight:800;padding:1px 6px;border-radius:6px;
+  background:var(--brand);color:#111;vertical-align:1px;
+}
+.nav-item.active .tag{background:var(--brand);color:#111}
+.nav-foot{font-size:11px;color:var(--faint);line-height:1.7;padding:12px 8px 0;border-top:1px solid var(--line);margin-top:8px}
+
+/* ---------- 右侧舞台 ---------- */
+.main{flex:1;min-width:0;padding:26px 30px 60px}
+.stage-head{margin-bottom:16px}
+.stage-head .crumb{font-size:12px;color:var(--faint);font-weight:700;margin-bottom:6px}
+.stage-head h2{margin:0 0 8px;font-size:22px;font-weight:800}
+.stage-head p{margin:0;font-size:13px;color:var(--muted);line-height:1.75;max-width:900px}
+.pros{display:flex;gap:10px;flex-wrap:wrap;margin-top:12px}
+.pill{font-size:12px;padding:6px 11px;border-radius:999px;line-height:1.4}
+.pill.good{background:#e8f7ee;color:#166534}
+.pill.bad{background:#fdecec;color:#9f1239}
+.pill.note{background:#eef2ff;color:#3730a3}
+.frame{
+  position:relative;background:var(--bg);border:1px solid #e2e5ea;border-radius:22px;
+  padding:26px;margin-top:18px;overflow:hidden;min-height:520px;
+}
+.frame-flag{
+  position:absolute;top:12px;right:16px;font-size:10px;font-weight:800;color:#9aa1ab;letter-spacing:.06em;
+}
+
+/* ---------- 复用组件（对齐 index.css 设计语言） ---------- */
+.ios-card{background:#fff;border-radius:24px;border:1px solid rgba(0,0,0,.02);box-shadow:0 8px 24px rgba(0,0,0,.04)}
+.ios-input{background:#F7F8FA;border:1px solid transparent;color:#111;font-weight:500;border-radius:12px;font-size:13px;padding:11px 14px}
+.ios-input:focus{background:#fff;border-color:var(--brand);box-shadow:0 0 0 4px rgba(255,232,21,.3);outline:none}
+.btn{border:0;cursor:pointer;border-radius:12px;font-weight:700;font-size:13px;display:inline-flex;align-items:center;justify-content:center;gap:8px;padding:11px 16px;transition:.18s}
+.btn-primary{background:var(--brand);color:#111;box-shadow:0 8px 18px rgba(255,214,0,.28)}
+.btn-primary:hover{background:var(--brand-deep)}
+.btn-primary:disabled{background:#F0F0F0;color:#aaa;box-shadow:none;cursor:not-allowed}
+.btn-ghost{background:#fff;border:1px solid #eceef1;color:#4b5563}
+.btn-ghost:hover{background:#f9fafb;color:#111}
+.btn-dark{background:#111827;color:#fff}
+.btn-dark:disabled{background:#e5e7eb;color:#9ca3af;cursor:not-allowed;box-shadow:none}
+.btn-sm{padding:8px 12px;font-size:12px;border-radius:10px}
+.icon{width:16px;height:16px;flex:0 0 auto}
+.icon.sm{width:14px;height:14px}
+.spin{animation:spin 1s linear infinite;transform-origin:50% 50%}
+@keyframes spin{to{transform:rotate(360deg)}}
+
+/* 商品管理页头 */
+.page-head{display:flex;align-items:flex-start;justify-content:space-between;gap:20px;flex-wrap:wrap}
+.page-head h3{margin:0;font-size:26px;font-weight:800;letter-spacing:-.02em}
+.page-head .desc{margin:8px 0 0;font-size:13px;color:var(--muted)}
+.head-actions{display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+.select-wrap{position:relative}
+.select-wrap select{appearance:none;padding-right:34px;min-width:200px;cursor:pointer}
+.select-wrap .chev{position:absolute;right:12px;top:50%;transform:translateY(-50%);pointer-events:none;color:#6b7280}
+.head-meta{width:100%;font-size:12px;color:var(--faint);margin-top:10px}
+.split{display:flex;align-items:stretch}
+.split .btn-primary{border-top-right-radius:0;border-bottom-right-radius:0}
+.split .caret{background:var(--brand);color:#111;border-left:1px solid rgba(0,0,0,.12);border-radius:0 12px 12px 0;padding:0 10px;display:flex;align-items:center;cursor:pointer;box-shadow:0 8px 18px rgba(255,214,0,.28)}
+.split .caret:hover{background:var(--brand-deep)}
+.menu{position:absolute;right:0;top:calc(100% + 8px);background:#fff;border-radius:14px;box-shadow:0 16px 40px rgba(0,0,0,.14);padding:6px;min-width:230px;z-index:30}
+.menu button{display:block;width:100%;text-align:left;border:0;background:transparent;padding:10px 12px;border-radius:10px;font-size:13px;cursor:pointer;color:#374151}
+.menu button:hover{background:#f3f4f6}
+.menu .m-desc{display:block;font-size:11px;color:var(--faint);margin-top:2px}
+
+/* 商品卡 */
+.item-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:18px;margin-top:22px}
+.item-card{padding:14px;border-radius:22px}
+.item-card.ring-pub{box-shadow:0 8px 24px rgba(0,0,0,.04),0 0 0 2px rgba(134,239,172,.75)}
+.item-card.ring-draft{box-shadow:0 8px 24px rgba(0,0,0,.04),0 0 0 2px rgba(253,224,71,.75)}
+.thumb{position:relative;aspect-ratio:1/1;border-radius:16px;overflow:hidden;margin-bottom:12px}
+.thumb .price{position:absolute;left:8px;top:8px;background:rgba(0,0,0,.5);color:#fff;font-size:11px;font-weight:800;padding:3px 7px;border-radius:8px}
+.thumb .badge{position:absolute;left:8px;bottom:8px;font-size:10px;font-weight:800;padding:3px 7px;border-radius:8px;display:flex;align-items:center;gap:4px}
+.badge-pub{background:rgba(34,197,94,.9);color:#fff}
+.badge-draft{background:rgba(250,204,21,.92);color:#422006}
+.item-card h4{margin:0 0 8px;font-size:13px;font-weight:700;line-height:1.45;height:38px;overflow:hidden}
+.item-card .id{font-size:11px;color:var(--muted);background:#f3f4f6;padding:4px 8px;border-radius:7px;display:inline-block;margin-bottom:8px}
+.row-btn{width:100%;display:flex;align-items:center;justify-content:space-between;gap:8px;border:1px solid #e5e7eb;background:#fff;border-radius:10px;padding:8px 11px;font-size:12px;font-weight:700;color:#4b5563;margin-bottom:8px;cursor:pointer}
+.know-btn{width:100%;border:0;border-radius:10px;padding:9px;font-size:12px;font-weight:700;display:flex;align-items:center;justify-content:center;gap:7px;cursor:pointer;margin-bottom:8px}
+.know-pub{background:#dcfce7;color:#14532d}
+.know-draft{background:#fef9c3;color:#713f12}
+.know-none{background:#f3f4f6;color:#4b5563}
+.mini-row{display:flex;gap:8px}
+.mini-row button{flex:1;border:0;border-radius:9px;padding:7px;font-size:11px;font-weight:700;background:#f3f4f6;color:#6b7280;cursor:pointer}
+
+/* 弹窗 */
+.modal{background:#fff;border-radius:30px;box-shadow:0 25px 50px -12px rgba(0,0,0,.25);overflow:hidden;display:flex;flex-direction:column;max-height:660px}
+.modal-head{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;padding:22px 26px 16px;border-bottom:1px solid var(--line)}
+.modal-head h3{margin:0;font-size:19px;font-weight:800;display:flex;align-items:center;gap:9px}
+.modal-head .sub{margin:5px 0 0;font-size:13px;color:var(--muted)}
+.chip-pub{background:var(--green-bg);color:#15803d;font-size:11px;font-weight:800;padding:3px 8px;border-radius:7px}
+.chip-none{background:#f3f4f6;color:#6b7280;font-size:11px;font-weight:800;padding:3px 8px;border-radius:7px}
+.modal-body{padding:22px 26px;overflow:auto;flex:1;display:grid;grid-template-columns:310px 1fr;gap:24px}
+.modal-foot{padding:16px 26px 20px;border-top:1px solid var(--line);display:grid;grid-template-columns:repeat(4,1fr);gap:12px}
+.aside{border-right:1px solid #eef0f3;padding-right:22px;display:flex;flex-direction:column;gap:16px}
+.aside .k{font-size:11px;font-weight:800;color:var(--muted);margin-bottom:8px}
+.readonly{border-left:4px solid #d1d5db;padding-left:12px}
+.readonly b{font-size:13px;display:block}
+.readonly .p{color:#ef4444;font-weight:800;font-size:13px;margin-top:4px}
+.readonly .d{font-size:11px;color:#4b5563;line-height:1.8;margin-top:8px;max-height:120px;overflow:hidden}
+.aside-btn{width:100%;display:flex;align-items:center;justify-content:space-between;background:#f3f4f6;border:0;border-radius:12px;padding:13px 15px;font-weight:700;font-size:13px;color:#374151;cursor:pointer}
+.aside-btn:hover{background:#eceef1}
+.aside-btn.accent{background:#111827;color:#fff}
+.aside-btn.accent:hover{background:#000}
+.aside-btn span.l{display:flex;align-items:center;gap:8px}
+.aside-btn:disabled{opacity:.5;cursor:not-allowed}
+.panel-old{border-left:4px solid var(--brand);padding-left:12px;display:flex;flex-direction:column;gap:11px}
+.panel-old .tip{font-size:11px;color:#4b5563;line-height:1.7}
+.quick{display:flex;justify-content:space-between;align-items:center;font-size:11px;gap:8px}
+.quick .acts{display:flex;gap:9px}
+.quick .acts button{border:0;background:transparent;font-weight:800;font-size:11px;cursor:pointer;padding:0}
+.list-old{max-height:184px;overflow:auto;display:flex;flex-direction:column;gap:9px;padding-right:4px}
+.opt-old{display:flex;gap:8px;align-items:flex-start;font-size:11px;color:#374151;cursor:pointer}
+.opt-old b{display:block;font-size:11.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.opt-old .m{color:var(--faint)}
+.state{font-size:10px;font-weight:800;padding:2px 6px;border-radius:6px;white-space:nowrap;flex:0 0 auto}
+.s-pub{background:var(--green-bg);color:#15803d}
+.s-draft{background:var(--yellow-bg);color:var(--yellow-ink)}
+.s-none{background:#f3f4f6;color:#9ca3af}
+.sticky-old{border-top:1px solid var(--line);padding-top:10px;display:flex;flex-direction:column;gap:9px}
+.sticky-old .warn{font-size:11px;color:#c2410c;font-weight:700}
+.sticky-old .m{font-size:11px;color:var(--muted)}
+.main-col{min-width:0;display:flex;flex-direction:column;gap:18px}
+.main-col .sec-head{display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid var(--line);padding-bottom:12px}
+.main-col h4{margin:0;font-size:14px;font-weight:800}
+.main-col .sec-head p{margin:4px 0 0;font-size:11px;color:var(--muted)}
+.step-label{font-size:13px;font-weight:800;margin-bottom:8px;display:block}
+.ta{width:100%;height:88px;resize:none;line-height:1.7}
+.entry{border-left:4px solid #4ade80;background:#fff;padding:11px 13px;border-radius:0 8px 8px 0;box-shadow:0 1px 0 #eef0f3}
+.entry .who{font-size:10px;font-weight:800;color:#15803d;margin-bottom:7px}
+.entry .grid{display:grid;grid-template-columns:1fr 110px;gap:8px}
+.section-t{display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;padding-top:14px;border-top:1px solid var(--line)}
+.empty-banner{
+  border:1px dashed #d4d4d8;background:linear-gradient(180deg,#fffdf0,#fff);border-radius:16px;padding:16px 18px;
+  display:flex;align-items:center;justify-content:space-between;gap:16px;
+}
+.empty-banner .t{font-size:13px;font-weight:800}
+.empty-banner .d{font-size:11.5px;color:var(--muted);margin-top:4px;line-height:1.65}
+
+/* 搬运中心弹窗（覆盖在 frame 内） */
+.overlay{position:absolute;inset:0;background:rgba(17,24,39,.42);backdrop-filter:blur(4px);display:flex;align-items:center;justify-content:center;padding:24px;z-index:40}
+.transfer{background:#fff;border-radius:26px;width:100%;max-width:880px;max-height:100%;display:flex;flex-direction:column;overflow:hidden;box-shadow:0 30px 60px rgba(0,0,0,.3)}
+.transfer-head{padding:20px 24px 0}
+.transfer-head .r1{display:flex;justify-content:space-between;align-items:flex-start}
+.transfer-head h3{margin:0;font-size:18px;font-weight:800}
+.transfer-head .sub{margin:5px 0 0;font-size:12px;color:var(--muted)}
+.tabs{display:flex;gap:6px;background:#f3f4f6;padding:5px;border-radius:14px;margin-top:16px}
+.tabs button{flex:1;border:0;background:transparent;padding:10px;border-radius:10px;font-size:13px;font-weight:700;color:#6b7280;cursor:pointer;display:flex;align-items:center;justify-content:center;gap:7px}
+.tabs button.on{background:#fff;color:#111;box-shadow:0 2px 6px rgba(0,0,0,.07)}
+.transfer-body{padding:18px 24px;overflow:auto;flex:1}
+.filters{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:14px}
+.search{position:relative;flex:1;min-width:220px}
+.search input{width:100%;padding-left:36px}
+.search .si{position:absolute;left:12px;top:50%;transform:translateY(-50%);color:#9ca3af}
+.chips{display:flex;gap:7px;flex-wrap:wrap}
+.chip{border:1px solid #e5e7eb;background:#fff;border-radius:999px;padding:7px 13px;font-size:12px;font-weight:700;color:#6b7280;cursor:pointer}
+.chip.on{background:#111827;border-color:#111827;color:#fff}
+.acct-group{margin-bottom:16px}
+.acct-title{display:flex;align-items:center;gap:8px;font-size:12px;font-weight:800;color:#374151;margin:0 0 10px}
+.acct-title .dot{width:7px;height:7px;border-radius:50%;background:#111}
+.acct-title .self{font-size:10px;font-weight:800;background:#eef2ff;color:#3730a3;padding:2px 7px;border-radius:6px}
+.cards{display:grid;grid-template-columns:repeat(2,1fr);gap:10px}
+.pick{
+  display:flex;gap:11px;align-items:center;border:1px solid #eceef1;border-radius:14px;padding:10px 12px;cursor:pointer;
+  background:#fff;transition:.15s;text-align:left;
+}
+.pick:hover{border-color:#d1d5db;background:#fcfcfd}
+.pick.on{border-color:#111827;box-shadow:0 0 0 2px rgba(17,24,39,.1)}
+.pick.dim{opacity:.45;cursor:not-allowed}
+.pick .tmb{width:46px;height:46px;border-radius:11px;flex:0 0 auto;position:relative;overflow:hidden}
+.pick .info{min-width:0;flex:1}
+.pick .info b{display:block;font-size:12.5px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pick .info .meta{font-size:11px;color:var(--faint);margin-top:3px;display:flex;gap:7px;align-items:center;flex-wrap:wrap}
+.pick .mark{width:20px;height:20px;border-radius:6px;border:1.5px solid #d1d5db;flex:0 0 auto;display:flex;align-items:center;justify-content:center;color:#fff}
+.pick .mark.radio{border-radius:50%}
+.pick.on .mark{background:#111827;border-color:#111827}
+.transfer-foot{border-top:1px solid var(--line);padding:14px 24px 18px;background:#fff}
+.sel-chips{display:flex;gap:7px;flex-wrap:wrap;margin-bottom:10px;max-height:62px;overflow:auto}
+.sel-chip{display:flex;align-items:center;gap:6px;background:#f3f4f6;border-radius:999px;padding:5px 8px 5px 11px;font-size:11.5px;font-weight:700;color:#374151}
+.sel-chip button{border:0;background:transparent;cursor:pointer;color:#9ca3af;display:flex;padding:0}
+.foot-row{display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap}
+.foot-row .sum{font-size:12px;color:var(--muted);line-height:1.7}
+.foot-row .sum b{color:#111}
+.foot-row .warn{color:#c2410c;font-weight:700}
+.preview{background:#f9fafb;border-radius:14px;padding:13px 15px;font-size:11.5px;color:#4b5563;line-height:1.8;margin-top:2px}
+.preview b{color:#111}
+.preview .kv{display:flex;gap:8px;flex-wrap:wrap;margin-top:6px}
+.preview .kv span{background:#fff;border:1px solid #eceef1;border-radius:8px;padding:3px 8px;font-size:11px}
+
+/* 穿梭框 */
+.shuttle{display:grid;grid-template-columns:1fr 1fr 232px;gap:14px}
+.col{border:1px solid #eceef1;border-radius:16px;display:flex;flex-direction:column;overflow:hidden;min-height:300px}
+.col .ch{padding:11px 13px;border-bottom:1px solid var(--line);font-size:12px;font-weight:800;display:flex;justify-content:space-between;align-items:center;background:#fbfbfc}
+.col .cb{padding:9px;overflow:auto;flex:1;display:flex;flex-direction:column;gap:7px}
+.col .empty{font-size:11.5px;color:var(--faint);text-align:center;padding:34px 12px;line-height:1.8}
+
+.toast{
+  position:absolute;top:18px;right:18px;background:#111827;color:#fff;font-size:12.5px;font-weight:700;
+  padding:11px 16px;border-radius:12px;box-shadow:0 12px 30px rgba(0,0,0,.24);z-index:60;
+  display:flex;align-items:center;gap:9px;animation:pop .2s ease;
+}
+.toast.ok{background:#16a34a}
+@keyframes pop{from{opacity:0;transform:translateY(-6px)}to{opacity:1;transform:none}}
+.hint-inline{font-size:11.5px;color:var(--faint);line-height:1.7;margin-top:8px}
+@media (max-width:1240px){.item-grid{grid-template-columns:repeat(2,1fr)}.modal-body{grid-template-columns:1fr}.aside{border-right:0;padding-right:0}}
+</style>
+</head>
+<body>
+<div class="shell">
+  <aside class="nav">
+    <h1>商品界面优化 · Demo</h1>
+    <div class="sub">三个问题 × 各 3 版方案，可点可试。<br/>静态原型，不连后端。</div>
+    <div id="navBox"></div>
+    <div class="nav-foot">
+      配色/圆角/控件对齐 <code>frontend/index.css</code><br/>
+      2026-08-30 · 咸鱼监控台
+    </div>
+  </aside>
+  <main class="main">
+    <div class="stage-head">
+      <div class="crumb" id="crumb"></div>
+      <h2 id="title"></h2>
+      <p id="desc"></p>
+      <div class="pros" id="pros"></div>
+    </div>
+    <div class="frame" id="frame">
+      <div class="frame-flag">DEMO</div>
+      <div id="stage"></div>
+    </div>
+  </main>
+</div>
+
+<script>
+/* ============ 图标 ============ */
+const svg = (p, extra='') => `<svg class="icon ${extra}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${p}</svg>`;
+const I = {
+  refresh: e => svg('<path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/>', e),
+  chevDown: e => svg('<path d="m6 9 6 6 6-6"/>', e),
+  chevUp: e => svg('<path d="m18 15-6-6-6 6"/>', e),
+  copy: e => svg('<rect width="14" height="14" x="8" y="8" rx="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>', e),
+  down: e => svg('<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/>', e),
+  up: e => svg('<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" x2="12" y1="3" y2="15"/>', e),
+  search: e => svg('<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>', e),
+  book: e => svg('<path d="M12 7v14"/><path d="M3 18a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h5a4 4 0 0 1 4 4 4 4 0 0 1 4-4h5a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1h-6a3 3 0 0 0-3 3 3 3 0 0 0-3-3z"/>', e),
+  check: e => svg('<path d="M20 6 9 17l-5-5"/>', e),
+  x: e => svg('<path d="M18 6 6 18M6 6l12 12"/>', e),
+  swap: e => svg('<path d="m16 3 4 4-4 4"/><path d="M20 7H4"/><path d="m8 21-4-4 4-4"/><path d="M4 17h16"/>', e),
+  history: e => svg('<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/>', e),
+  bot: e => svg('<rect width="18" height="12" x="3" y="8" rx="2"/><path d="M12 2v6M8 14h.01M16 14h.01"/>', e),
+  plus: e => svg('<path d="M5 12h14M12 5v14"/>', e),
+  save: e => svg('<path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><path d="M17 21v-8H7v8M7 3v5h8"/>', e),
+  send: e => svg('<path d="m22 2-7 20-4-9-9-4z"/>', e),
+  spinner: e => svg('<path d="M21 12a9 9 0 1 1-6.22-8.56"/>', 'spin ' + (e||'')),
+  arrowLeft: e => svg('<path d="M19 12H5M12 19l-7-7 7-7"/>', e),
+  arrowRight: e => svg('<path d="M5 12h14M12 5l7 7-7 7"/>', e),
+  layers: e => svg('<path d="m12 2 9 5-9 5-9-5 9-5z"/><path d="m3 12 9 5 9-5"/><path d="m3 17 9 5 9-5"/>', e),
+};
+
+/* ============ 模拟数据 ============ */
+const ACCOUNTS = [
+  { id:'a1', name:'陈潇轩很专业' },
+  { id:'a2', name:'小梅很专业' },
+  { id:'a3', name:'寻艺服务' },
+];
+const G = ['linear-gradient(135deg,#1f2937,#4b5563)','linear-gradient(135deg,#7c3aed,#c084fc)','linear-gradient(135deg,#0ea5e9,#67e8f9)','linear-gradient(135deg,#f97316,#fbbf24)','linear-gradient(135deg,#059669,#6ee7b7)','linear-gradient(135deg,#db2777,#f9a8d4)','linear-gradient(135deg,#334155,#94a3b8)','linear-gradient(135deg,#b45309,#fcd34d)'];
+const ITEMS = [
+  { id:'1073309148', acc:'a1', title:'Codex邀请送积分活动',        price:'2.99',  st:'published', v:4, g:0 },
+  { id:'1076439836', acc:'a1', title:'Codex邀请重置送积分',        price:'2.99',  st:'published', v:3, g:1 },
+  { id:'1081226741', acc:'a1', title:'ChatGPT Plus 合租一个月',     price:'28.00', st:'none',      v:0, g:2 },
+  { id:'1077451920', acc:'a2', title:'Claude Pro 邀请码 5x',        price:'145.00',st:'draft',     v:0, g:3 },
+  { id:'1079338265', acc:'a2', title:'Cursor Pro 教育认证代做',      price:'59.00', st:'published', v:2, g:4 },
+  { id:'1082665413', acc:'a2', title:'Gemini Advanced 一年会员',     price:'88.00', st:'none',      v:0, g:5 },
+  { id:'1084119027', acc:'a3', title:'Midjourney 标准订阅代开',      price:'168.00',st:'none',      v:0, g:6 },
+  { id:'1085562780', acc:'a3', title:'Perplexity Pro 一年兑换码',    price:'39.00', st:'draft',     v:0, g:7 },
+];
+const CURRENT = ITEMS[0];
+const accName = id => (ACCOUNTS.find(a => a.id === id) || {}).name || '';
+const stateChip = it => it.st === 'published'
+  ? `<span class="state s-pub">已发布 v${it.v}</span>`
+  : it.st === 'draft' ? `<span class="state s-draft">已有草稿</span>` : `<span class="state s-none">无档案</span>`;
+
+/* ============ 方案清单 ============ */
+const PANELS = {
+  p1a: {
+    group:'问题 1 · 右上角两个刷新圈', nav:'A 单按钮 · 上下文自适应', rec:true,
+    title:'方案 1A：只留一个按钮，按所选账号自动换身份',
+    desc:'删掉账号下拉左边的独立小圈。单账号时按钮是「同步商品」（真去闲鱼拉一遍），选「全部账号」时同一个按钮变成「刷新列表」（只重拉本地数据，平台不动）。转圈只发生在这一个按钮上，切换账号不再让它空转。按钮下方补一行「上次同步：3 分钟前」，用户不用靠转圈判断有没有同步过。',
+    pros:[['good','界面只剩一个圈，语义永远和当前上下文一致'],['good','全部账号视图仍有刷新入口，不留死角'],['note','同一按钮两种身份，需要文案和 tooltip 讲清楚']],
+    render: () => itemsPage('A'),
+  },
+  p1b: {
+    group:'问题 1 · 右上角两个刷新圈', nav:'B 直接删除小圈',
+    title:'方案 1B：只删小圈，其它一律不动',
+    desc:'最保守的一版：删掉独立刷新按钮，「同步商品」保持原样（选全部账号时置灰）。改动面最小、几乎零风险，代价是选「全部账号」时页面上没有任何刷新入口，只能靠切走再切回来触发重载。',
+    pros:[['good','改动最小，回归风险几乎为零'],['bad','「全部账号」视图彻底没有刷新入口'],['bad','按钮置灰时用户不知道该怎么办']],
+    render: () => itemsPage('B'),
+  },
+  p1c: {
+    group:'问题 1 · 右上角两个刷新圈', nav:'C 分裂按钮 + 菜单',
+    title:'方案 1C：主按钮同步，附加下拉菜单收纳次要动作',
+    desc:'黄色按钮右侧接一个 ⌄，菜单里放「仅刷新本地列表」和「同步全部账号（逐个跑）」。能力最全，圈也只有一个（转在主按钮上）。代价是多一层交互，而且「同步全部账号」会连续打多次平台接口，需要额外的节流与失败汇总。',
+    pros:[['good','三种意图都有入口，能力最全'],['note','多一层菜单，首次使用需要探索'],['bad','「同步全部账号」要新增串行调度与部分失败的汇总提示']],
+    render: () => itemsPage('C'),
+  },
+  p2a: {
+    group:'问题 2 · 从其他商品/账号导入档案', nav:'A 左栏双折叠面板',
+    title:'方案 2A：左栏并列两个折叠面板（导入 / 分发）',
+    desc:'在现有「复制到其他商品」上面再加一个「从其他商品导入」，两个面板并列、样式一致。结构上最贴近现在的代码，改动小；但两个面板都挤在 310px 的窄栏里，展开后左栏很长要滚动，问题 3 的「难受」并没有被解决。',
+    pros:[['good','贴合现有结构，前端改动量最小'],['bad','窄栏塞两个长面板，滚动更严重'],['bad','跨账号商品多起来时，这个宽度撑不住']],
+    render: () => knowledgeModal('2a'),
+  },
+  p2b: {
+    group:'问题 2 · 从其他商品/账号导入档案', nav:'B 档案搬运中心（双向）', rec:true,
+    title:'方案 2B：一个「档案搬运」入口，独立弹窗内双向切换',
+    desc:'左栏把两个入口合成一个「档案搬运」按钮，点开是独立的宽弹窗，顶部两个 tab：「← 从其他商品导入」和「复制到其他商品 →」。商品按账号分组展示、带缩略图和档案状态，导入是单选（一个来源），分发是多选（多个目标）。同一个弹窗同时解决问题 2 和问题 3。',
+    pros:[['good','导入/分发共用一套心智，方向由 tab 明示，不绕'],['good','宽弹窗容得下跨账号分组、缩略图、影响预览'],['note','新增一个组件文件，前后端都要动']],
+    render: () => knowledgeModal('2b', { transfer:'import' }),
+  },
+  p2c: {
+    group:'问题 2 · 从其他商品/账号导入档案', nav:'C 空态引导条',
+    title:'方案 2C：没档案时才在正文顶部弹一条引导',
+    desc:'当前商品没有任何档案时，「第 1 步 · 商品概览」上方出现一条引导：「还没建档？可以从其他商品复制一份现成的」。命中的正是用户描述的场景，引导性最强；但一旦有了草稿这条就消失，之后想推倒重来、重新从别处导一份就找不到入口了。',
+    pros:[['good','正好在用户最需要的时刻出现，引导性最强'],['bad','有草稿后入口消失，无法重新导入覆盖'],['note','需要和常驻入口组合使用才完整']],
+    render: () => knowledgeModal('2c'),
+  },
+  p3a: {
+    group:'问题 3 · 复制到其他商品的体验', nav:'A 原地优化（仍在左栏）',
+    title:'方案 3A：不挪位置，把左栏这块面板本身做顺手',
+    desc:'保持在左栏，但把体验补齐：快捷筛选做成 chips（全部 / 无档案 / 有档案），每行加 34px 缩略图和价格，已选项在底部以可删 chip 呈现，底部操作条固定一条、按钮改品牌黄。适合想小步快跑、先止痛的情况。',
+    pros:[['good','不引入新弹窗，改动集中在一个组件里'],['good','已选 chips 让「我到底选了谁」一眼可见'],['bad','310px 的物理宽度限制还在，多目标时依然拥挤']],
+    render: () => knowledgeModal('3a'),
+  },
+  p3b: {
+    group:'问题 3 · 复制到其他商品的体验', nav:'B 宽弹窗 + 卡片网格', rec:true,
+    title:'方案 3B：搬进宽弹窗，两列卡片 + 已选 chips + 影响预览',
+    desc:'与方案 2B 是同一个弹窗的另一个 tab。880px 宽、两列卡片网格，搜索 / 账号筛选 / 状态 chips 在顶部一行，底部固定条实时显示「已选 N 个，其中 M 个已有档案将被覆盖」，并把已选项做成可单独移除的 chip。批量选十几个也不憋屈。',
+    pros:[['good','空间充足，批量选择和确认都轻松'],['good','覆盖影响在按钮上方直接说清楚，误操作概率低'],['note','与 2B 共用组件，两个问题一次解决']],
+    render: () => knowledgeModal('3b', { transfer:'distribute' }),
+  },
+  p3c: {
+    group:'问题 3 · 复制到其他商品的体验', nav:'C 穿梭框（候选/已选/预览）',
+    title:'方案 3C：左右穿梭框，第三列实时算影响',
+    desc:'经典的穿梭框：左边候选、中间已选、右边实时列出这次会覆盖什么。批量操作最严谨，适合一次处理几十个商品；但对只想复制给一两个商品的日常场景来说，步骤偏重，界面也偏「后台管理系统」，跟这套 iOS 风格不太搭。',
+    pros:[['good','大批量场景最清晰，影响面一目了然'],['bad','日常一两个目标时步骤过重'],['bad','视觉风格偏企业后台，与现有设计语言有距离']],
+    render: () => knowledgeModal('3c', { transfer:'shuttle' }),
+  },
+};
+
+/* ============ 状态 ============ */
+let current = 'p1a';
+const S = {
+  account:'a1', syncing:false, menuOpen:false, lastSync:'3 分钟前',
+  oldOpen:true, transferOpen:false, transferTab:'import',
+  importPick:null, targets:[], keyword:'', filter:'all', acctFilter:'all',
+  toast:null,
+};
+
+/* ============ 导航 ============ */
+function buildNav(){
+  const groups = {};
+  Object.entries(PANELS).forEach(([k,v]) => { (groups[v.group] = groups[v.group] || []).push([k,v]); });
+  document.getElementById('navBox').innerHTML = Object.entries(groups).map(([g, list]) => `
+    <div class="nav-group">
+      <p class="g-title">${g}</p>
+      ${list.map(([k,v]) => `<button class="nav-item${k===current?' active':''}" data-k="${k}">${v.nav}${v.rec?'<span class="tag">推荐</span>':''}</button>`).join('')}
+    </div>`).join('');
+  document.querySelectorAll('.nav-item').forEach(b => b.onclick = () => go(b.dataset.k));
+}
+function go(k){
+  current = k;
+  S.syncing = false; S.menuOpen = false; S.transferOpen = false; S.toast = null;
+  S.importPick = null; S.targets = []; S.keyword = ''; S.filter = 'all'; S.acctFilter = 'all';
+  S.oldOpen = true; S.account = 'a1';
+  const p = PANELS[k];
+  if (k === 'p2b') { S.transferOpen = true; S.transferTab = 'import'; }
+  if (k === 'p3b') { S.transferOpen = true; S.transferTab = 'distribute'; S.targets = ['1081226741','1076439836']; }
+  if (k === 'p3c') { S.transferOpen = true; S.transferTab = 'distribute'; S.targets = ['1081226741']; }
+  if (k === 'p3a') { S.targets = ['1076439836']; }
+  buildNav(); paint();
+}
+function paint(){
+  const p = PANELS[current];
+  document.getElementById('crumb').textContent = p.group;
+  document.getElementById('title').textContent = p.title;
+  document.getElementById('desc').textContent = p.desc;
+  document.getElementById('pros').innerHTML = p.pros.map(([t,x]) => `<span class="pill ${t}">${x}</span>`).join('');
+  document.getElementById('stage').innerHTML = p.render();
+  const old = document.querySelector('.toast'); if (old) old.remove();
+  if (S.toast) {
+    const d = document.createElement('div');
+    d.className = 'toast ok'; d.innerHTML = I.check() + S.toast;
+    document.getElementById('frame').appendChild(d);
+  }
+  bind();
+}
+function toast(msg){ S.toast = msg; paint(); setTimeout(() => { S.toast = null; const t = document.querySelector('.toast'); if (t) t.remove(); }, 2600); }
+
+/* ============ 问题 1：商品管理页 ============ */
+function itemsPage(variant){
+  const all = S.account === 'all';
+  const list = all ? ITEMS : ITEMS.filter(i => i.acc === S.account);
+  let actions = '';
+  if (variant === 'A') {
+    const label = all ? '刷新列表' : '同步商品';
+    actions = `
+      <button class="btn btn-primary" data-act="sync" title="${all ? '全部账号视图不调用闲鱼同步，只重新拉取本地商品数据' : '去闲鱼拉取该账号的在售商品，并刷新列表'}">
+        ${S.syncing ? I.spinner() : I.refresh()}${S.syncing ? (all ? '刷新中…' : '同步中…') : label}
+      </button>`;
+  } else if (variant === 'B') {
+    actions = `
+      <button class="btn btn-primary" data-act="sync" ${all ? 'disabled' : ''}>
+        ${S.syncing ? I.spinner() : I.refresh()}${S.syncing ? '同步中…' : '同步商品'}
+      </button>`;
+  } else {
+    actions = `
+      <div class="split" style="position:relative">
+        <button class="btn btn-primary" data-act="sync" ${all ? 'disabled' : ''}>
+          ${S.syncing ? I.spinner() : I.refresh()}${S.syncing ? '同步中…' : '同步商品'}
+        </button>
+        <div class="caret" data-act="menu">${I.chevDown('sm')}</div>
+        ${S.menuOpen ? `<div class="menu">
+          <button data-act="m-local">仅刷新本地列表<span class="m-desc">不调用闲鱼接口，只重拉数据库里的商品</span></button>
+          <button data-act="m-all">同步全部账号<span class="m-desc">逐个账号串行同步，结束后汇总成功与失败</span></button>
+        </div>` : ''}
+      </div>`;
+  }
+  return `
+    <div class="page-head">
+      <div>
+        <h3>商品管理</h3>
+        <p class="desc">从闲鱼账号同步商品，并管理自动发货相关状态。</p>
+      </div>
+      <div class="head-actions">
+        <div class="select-wrap">
+          <select class="ios-input" data-act="acct">
+            ${ACCOUNTS.map(a => `<option value="${a.id}"${S.account===a.id?' selected':''}>${a.name}</option>`).join('')}
+            <option value="all"${all?' selected':''}>全部账号</option>
+          </select>
+          <span class="chev">${I.chevDown('sm')}</span>
+        </div>
+        ${actions}
+        <div class="head-meta" style="text-align:right">
+          ${variant === 'A'
+            ? (all ? '当前查看：全部账号商品 · 该视图只做本地刷新' : `上次同步：${S.lastSync} · 共 ${list.length} 个在售商品`)
+            : (all ? '「同步商品」需要先选择单个账号' : `上次同步：${S.lastSync}`)}
+        </div>
+      </div>
+    </div>
+    <div class="item-grid">${list.slice(0,4).map(itemCard).join('')}</div>`;
+}
+function itemCard(it){
+  const ring = it.st === 'published' ? 'ring-pub' : it.st === 'draft' ? 'ring-draft' : '';
+  const badge = it.st === 'published'
+    ? `<span class="badge badge-pub">${I.book('sm')}档案 v${it.v}</span>`
+    : it.st === 'draft' ? `<span class="badge badge-draft">${I.book('sm')}档案草稿</span>` : '';
+  const know = it.st === 'published'
+    ? `<button class="know-btn know-pub">${I.book('sm')}知识档案 · 已发布 v${it.v}</button>`
+    : it.st === 'draft' ? `<button class="know-btn know-draft">${I.book('sm')}知识档案 · 草稿未发布</button>`
+    : `<button class="know-btn know-none">${I.book('sm')}知识档案 · 未建档</button>`;
+  return `
+    <div class="ios-card item-card ${ring}">
+      <div class="thumb" style="background:${G[it.g]}">
+        <span class="price">¥${it.price}</span>${badge}
+      </div>
+      <h4>${it.title}</h4>
+      <span class="id">ID: ${it.id.slice(0,8)}…</span>
+      <button class="row-btn"><span>自动发货</span><span style="color:#7c3aed">邀请重置</span></button>
+      ${know}
+      <div class="mini-row"><button>多规格</button><button>多数量发货</button></div>
+    </div>`;
+}
+
+/* ============ 问题 2/3：知识档案弹窗 ============ */
+function knowledgeModal(mode, opt = {}){
+  let asidePanels = '';
+  if (mode === '2a') {
+    asidePanels = `
+      <button class="aside-btn accent" data-act="noop"><span class="l">${I.down('sm')}从其他商品导入</span>${I.chevUp('sm')}</button>
+      ${importPanelNarrow()}
+      <button class="aside-btn" data-act="noop"><span class="l">${I.copy('sm')}复制到其他商品</span>${I.chevDown('sm')}</button>
+      <button class="aside-btn" data-act="noop"><span class="l">${I.history('sm')}版本记录</span>${I.chevDown('sm')}</button>`;
+  } else if (mode === '2b' || mode === '3b' || mode === '3c') {
+    asidePanels = `
+      <button class="aside-btn accent" data-act="open-transfer"><span class="l">${I.swap('sm')}档案搬运</span>${I.arrowRight('sm')}</button>
+      <p class="hint-inline">从其他商品（含其他账号）导入一份现成档案，或把当前档案复制给其他商品——都在这里。</p>
+      <button class="aside-btn" data-act="noop"><span class="l">${I.history('sm')}版本记录</span>${I.chevDown('sm')}</button>`;
+  } else if (mode === '2c') {
+    asidePanels = `
+      <button class="aside-btn" data-act="noop"><span class="l">${I.copy('sm')}复制到其他商品</span>${I.chevDown('sm')}</button>
+      <button class="aside-btn" data-act="noop"><span class="l">${I.history('sm')}版本记录</span>${I.chevDown('sm')}</button>`;
+  } else if (mode === '3a') {
+    asidePanels = `
+      <button class="aside-btn accent" data-act="noop"><span class="l">${I.copy('sm')}复制到其他商品</span>${I.chevUp('sm')}</button>
+      ${distributePanelNarrow()}
+      <button class="aside-btn" data-act="noop"><span class="l">${I.history('sm')}版本记录</span>${I.chevDown('sm')}</button>`;
+  }
+
+  const emptyBanner = mode === '2c' ? `
+    <div class="empty-banner">
+      <div>
+        <div class="t">这个商品还没有知识档案</div>
+        <div class="d">可以从你其他商品（含其他账号）复制一份现成的过来，改几句就能发布；也可以从头写概览让 AI 生成。</div>
+      </div>
+      <button class="btn btn-dark" style="flex:0 0 auto" data-act="open-transfer">${I.down('sm')}从其他商品导入</button>
+    </div>` : '';
+
+  const isEmptyDemo = mode === '2c';
+  const modal = `
+    <div class="modal">
+      <div class="modal-head">
+        <div>
+          <h3>商品知识档案 ${isEmptyDemo ? '<span class="chip-none">未建档</span>' : '<span class="chip-pub">已发布 v4</span>'}</h3>
+          <p class="sub">${isEmptyDemo ? 'ChatGPT Plus 合租一个月' : CURRENT.title}</p>
+        </div>
+        <button class="btn btn-ghost btn-sm">${I.x('sm')}</button>
+      </div>
+      <div class="modal-body">
+        <div class="aside">
+          <div>
+            <div class="k">闲鱼原始详情 · 只读</div>
+            <div class="readonly">
+              <b>${isEmptyDemo ? 'ChatGPT Plus 合租一个月' : CURRENT.title}</b>
+              <div class="p">¥${isEmptyDemo ? '28.00' : CURRENT.price}</div>
+              <div class="d">8月3日更新codex邀请<br/><br/>codex邀请送积分，250-1000积分<br/>官方正价买 20$=500积分<br/>拍下后我发邮箱等你邀请即可，每人最多三次<br/>确认有资格再拍<br/>咸鱼规矩多，请合理使用，避免违禁词</div>
+            </div>
+          </div>
+          ${asidePanels}
+        </div>
+        <div class="main-col">
+          ${emptyBanner}
+          <div class="sec-head">
+            <div><h4>草稿档案</h4><p>训练测试读取草稿，真实买家只读取已发布版本。</p></div>
+          </div>
+          <div>
+            <label class="step-label">第 1 步 · 商品概览</label>
+            <textarea class="ios-input ta">${isEmptyDemo ? '' : '这个就是 Codex 最新的那个邀请活动，标价是邀请一次的价格，也就是一个邮箱。用户拍之前可以让他先检查一下自己的邀请界面有没有额度，一般是 250~1000…'}</textarea>
+            <button class="btn btn-dark" style="width:100%;margin-top:12px;padding:13px">${I.bot('sm')}第 2 步 · AI 生成结构化草稿</button>
+          </div>
+          <div>
+            <div class="section-t"><h4>规格与价格</h4><button class="btn btn-ghost btn-sm">${I.plus('sm')}补充</button></div>
+            ${isEmptyDemo ? `<div style="border:1px dashed #e5e7eb;border-radius:10px;padding:16px;font-size:11.5px;color:#9ca3af">暂无内容，可手动补充或让 AI 生成草稿</div>` : `
+            <div class="entry">
+              <div class="who">AI生成 · 已确认</div>
+              <div class="grid">
+                <input class="ios-input" value="单次邀请价格" /><input class="ios-input" value="¥3.20" />
+              </div>
+              <textarea class="ios-input" style="width:100%;height:52px;resize:none;margin-top:8px">标价为邀请一次的价格，即一个邮箱的邀请费用。</textarea>
+            </div>`}
+          </div>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn btn-ghost">关闭</button>
+        <button class="btn btn-ghost">${I.save('sm')}保存草稿</button>
+        <button class="btn btn-dark">${I.send('sm')}进入训练测试</button>
+        <button class="btn btn-primary">${I.check('sm')}发布到真实AI</button>
+      </div>
+    </div>`;
+  const overlay = S.transferOpen
+    ? (opt.transfer === 'shuttle' || current === 'p3c' ? shuttleModal() : transferModal())
+    : '';
+  return modal + overlay;
+}
+
+/* ---- 2A：窄栏导入面板 ---- */
+function importPanelNarrow(){
+  const list = ITEMS.filter(i => i.id !== CURRENT.id && i.st !== 'none');
+  return `
+    <div class="panel-old">
+      <div class="tip">选一个商品，把它的档案复制成<b>当前商品的草稿</b>；当前草稿会被整体替换，已发布版本不受影响。</div>
+      <input class="ios-input" style="width:100%" placeholder="搜索商品标题或ID" />
+      <div class="quick"><span style="color:#6b7280">可选来源 ${list.length} 个</span>
+        <div class="acts"><button style="color:#1d4ed8">仅本账号</button><button style="color:#6b7280">全部账号</button></div>
+      </div>
+      <div class="list-old">
+        ${list.map(it => `
+          <label class="opt-old">
+            <input type="radio" name="src" style="margin-top:2px" ${it.id==='1076439836'?'checked':''} />
+            <span style="min-width:0;flex:1">
+              <b>${it.title}</b>
+              <span class="m">${accName(it.acc)} · ¥${it.price}</span>
+            </span>
+            ${stateChip(it)}
+          </label>`).join('')}
+      </div>
+      <div class="sticky-old">
+        <div class="m">将用「Codex邀请重置送积分」的已发布 v3 覆盖当前草稿</div>
+        <button class="btn btn-dark" style="width:100%">导入为当前草稿</button>
+      </div>
+    </div>`;
+}
+
+/* ---- 3A：窄栏分发面板（原地优化版） ---- */
+function distributePanelNarrow(){
+  const list = ITEMS.filter(i => i.acc === CURRENT.acc && i.id !== CURRENT.id);
+  const shown = list.filter(i => S.filter === 'all' ? true : S.filter === 'none' ? i.st === 'none' : i.st !== 'none');
+  const covered = S.targets.filter(id => (ITEMS.find(i => i.id === id) || {}).st !== 'none').length;
+  return `
+    <div class="panel-old">
+      <div class="tip">复制当前完整知识档案并覆盖目标商品草稿；不会自动发布，也不影响目标已发布版本。</div>
+      <input class="ios-input" style="width:100%" placeholder="搜索商品标题或ID" />
+      <div class="chips">
+        ${[['all','全部'],['none','无档案'],['has','有档案']].map(([k,l]) =>
+          `<button class="chip${S.filter===k?' on':''}" data-act="filter" data-v="${k}" style="padding:5px 10px;font-size:11px">${l}</button>`).join('')}
+      </div>
+      <div class="list-old">
+        ${shown.map(it => `
+          <button class="pick${S.targets.includes(it.id)?' on':''}" data-act="pick" data-id="${it.id}" style="padding:8px 9px">
+            <span class="tmb" style="background:${G[it.g]};width:34px;height:34px;border-radius:9px"></span>
+            <span class="info"><b style="font-size:12px">${it.title}</b><span class="meta">¥${it.price} ${stateChip(it)}</span></span>
+            <span class="mark" style="width:18px;height:18px">${S.targets.includes(it.id)?I.check('sm'):''}</span>
+          </button>`).join('')}
+        ${shown.length===0?'<div class="col-empty" style="font-size:11px;color:#9ca3af;padding:12px 0">没有匹配的商品</div>':''}
+      </div>
+      ${S.targets.length ? `<div class="sel-chips">${S.targets.map(id => {
+        const it = ITEMS.find(i => i.id === id);
+        return `<span class="sel-chip">${it.title.slice(0,8)}…<button data-act="pick" data-id="${id}">${I.x('sm')}</button></span>`;
+      }).join('')}</div>` : ''}
+      <div class="sticky-old">
+        <div class="m">将覆盖 <b>${S.targets.length}</b> 个目标商品草稿，已发布版本保持不变</div>
+        ${covered ? `<div class="warn">其中 ${covered} 个已有档案，其草稿会被本档案顶掉</div>` : ''}
+        <button class="btn btn-primary" style="width:100%" ${S.targets.length?'':'disabled'} data-act="do-copy">覆盖所选 ${S.targets.length} 个商品草稿</button>
+      </div>
+    </div>`;
+}
+
+/* ---- 2B / 3B：档案搬运中心 ---- */
+function transferModal(){
+  const isImport = S.transferTab === 'import';
+  const kw = S.keyword.trim().toLowerCase();
+  let pool = ITEMS.filter(i => i.id !== CURRENT.id);
+  if (isImport) pool = pool.filter(i => i.st !== 'none');
+  if (S.acctFilter !== 'all') pool = pool.filter(i => i.acc === S.acctFilter);
+  if (S.filter === 'none') pool = pool.filter(i => i.st === 'none');
+  if (S.filter === 'has') pool = pool.filter(i => i.st !== 'none');
+  if (kw) pool = pool.filter(i => i.title.toLowerCase().includes(kw) || i.id.includes(kw));
+
+  const groups = ACCOUNTS.map(a => [a, pool.filter(i => i.acc === a.id)]).filter(([, l]) => l.length);
+  const src = S.importPick ? ITEMS.find(i => i.id === S.importPick) : null;
+  const covered = S.targets.filter(id => (ITEMS.find(i => i.id === id) || {}).st !== 'none').length;
+
+  const filterChips = isImport
+    ? [['all','全部来源'],['has','只看有档案']]
+    : [['all','全部商品'],['none','只看无档案'],['has','只看有档案']];
+
+  return `
+  <div class="overlay">
+    <div class="transfer">
+      <div class="transfer-head">
+        <div class="r1">
+          <div>
+            <h3>档案搬运</h3>
+            <p class="sub">当前商品：${CURRENT.title} · ${accName(CURRENT.acc)} · 已发布 v${CURRENT.v}</p>
+          </div>
+          <button class="btn btn-ghost btn-sm" data-act="close-transfer">${I.x('sm')}</button>
+        </div>
+        <div class="tabs">
+          <button class="${isImport?'on':''}" data-act="tab" data-v="import">${I.down('sm')}从其他商品导入</button>
+          <button class="${isImport?'':'on'}" data-act="tab" data-v="distribute">${I.up('sm')}复制到其他商品</button>
+        </div>
+      </div>
+      <div class="transfer-body">
+        <div class="preview" style="margin-bottom:14px">
+          ${isImport
+            ? `把<b>别人的档案</b>搬进来：选一个来源商品，它的档案会成为<b>当前商品的草稿</b>。当前草稿被整体替换，<b>已发布版本和历史版本不受影响</b>，导入后仍需你确认并手动发布。`
+            : `把<b>当前档案</b>发出去：选中的目标商品草稿会被本档案覆盖，<b>不会自动发布</b>，目标的已发布版本与历史版本保持不变。`}
+        </div>
+        <div class="filters">
+          <div class="search">
+            <span class="si">${I.search('sm')}</span>
+            <input class="ios-input" data-act="kw" value="${S.keyword}" placeholder="搜索商品标题或 ID" />
+          </div>
+          <div class="chips">
+            <button class="chip${S.acctFilter==='all'?' on':''}" data-act="acctf" data-v="all">全部账号</button>
+            ${ACCOUNTS.map(a => `<button class="chip${S.acctFilter===a.id?' on':''}" data-act="acctf" data-v="${a.id}">${a.name}</button>`).join('')}
+          </div>
+          <div class="chips">
+            ${filterChips.map(([k,l]) => `<button class="chip${S.filter===k?' on':''}" data-act="filter" data-v="${k}">${l}</button>`).join('')}
+          </div>
+        </div>
+        ${groups.length ? groups.map(([a, list]) => `
+          <div class="acct-group">
+            <p class="acct-title"><span class="dot"></span>${a.name}<span style="color:#9ca3af;font-weight:600">（${list.length}）</span>${a.id===CURRENT.acc?'<span class="self">当前账号</span>':''}</p>
+            <div class="cards">
+              ${list.map(it => pickCard(it, isImport)).join('')}
+            </div>
+          </div>`).join('')
+        : `<div style="text-align:center;color:#9ca3af;font-size:12.5px;padding:48px 0;line-height:1.9">没有符合条件的商品<br/>换个关键词，或把账号筛选切回「全部账号」</div>`}
+      </div>
+      <div class="transfer-foot">
+        ${!isImport && S.targets.length ? `<div class="sel-chips">${S.targets.map(id => {
+          const it = ITEMS.find(i => i.id === id);
+          return `<span class="sel-chip">${it.title}<button data-act="pick" data-id="${id}">${I.x('sm')}</button></span>`;
+        }).join('')}</div>` : ''}
+        <div class="foot-row">
+          <div class="sum">
+            ${isImport
+              ? (src
+                  ? `将用 <b>${src.title}</b>（${accName(src.acc)} · ${src.st==='published'?'已发布 v'+src.v:'草稿'}）覆盖当前商品草稿<br/><span class="warn">当前草稿的 6 个分区内容会被整体替换</span>`
+                  : '先在上面选一个来源商品')
+              : (S.targets.length
+                  ? `已选 <b>${S.targets.length}</b> 个目标${covered ? `，<span class="warn">其中 ${covered} 个已有档案，草稿会被顶掉</span>` : '，均为无档案商品，可放心覆盖'}`
+                  : '先在上面勾选要覆盖的目标商品，可多选')}
+          </div>
+          <button class="btn btn-primary" style="padding:13px 22px" ${(isImport ? !src : !S.targets.length) ? 'disabled' : ''} data-act="${isImport?'do-import':'do-copy'}">
+            ${isImport ? '导入为当前商品草稿' : `覆盖所选 ${S.targets.length} 个商品草稿`}
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>`;
+}
+function pickCard(it, isImport){
+  const on = isImport ? S.importPick === it.id : S.targets.includes(it.id);
+  return `
+    <button class="pick${on?' on':''}" data-act="${isImport?'pick-src':'pick'}" data-id="${it.id}">
+      <span class="tmb" style="background:${G[it.g]}"></span>
+      <span class="info">
+        <b>${it.title}</b>
+        <span class="meta">¥${it.price} · …${it.id.slice(-6)} ${stateChip(it)}</span>
+      </span>
+      <span class="mark${isImport?' radio':''}">${on?I.check('sm'):''}</span>
+    </button>`;
+}
+
+/* ---- 3C：穿梭框 ---- */
+function shuttleModal(){
+  const pool = ITEMS.filter(i => i.id !== CURRENT.id && !S.targets.includes(i.id));
+  const chosen = S.targets.map(id => ITEMS.find(i => i.id === id)).filter(Boolean);
+  const covered = chosen.filter(i => i.st !== 'none').length;
+  return `
+  <div class="overlay">
+    <div class="transfer" style="max-width:920px">
+      <div class="transfer-head">
+        <div class="r1">
+          <div><h3>复制档案到其他商品</h3><p class="sub">来源：${CURRENT.title} · 已发布 v${CURRENT.v}</p></div>
+          <button class="btn btn-ghost btn-sm" data-act="close-transfer">${I.x('sm')}</button>
+        </div>
+      </div>
+      <div class="transfer-body">
+        <div class="shuttle">
+          <div class="col">
+            <div class="ch"><span>候选商品（${pool.length}）</span><button class="btn btn-ghost btn-sm" data-act="add-all">全部加入</button></div>
+            <div class="cb">
+              ${pool.map(it => `
+                <button class="pick" data-act="pick" data-id="${it.id}" style="padding:8px 10px">
+                  <span class="tmb" style="background:${G[it.g]};width:34px;height:34px"></span>
+                  <span class="info"><b style="font-size:12px">${it.title}</b><span class="meta">${accName(it.acc)} ${stateChip(it)}</span></span>
+                  <span class="mark" style="border:0;color:#9ca3af">${I.arrowRight('sm')}</span>
+                </button>`).join('')}
+              ${pool.length===0?'<div class="empty">候选已全部加入右侧</div>':''}
+            </div>
+          </div>
+          <div class="col">
+            <div class="ch"><span>已选目标（${chosen.length}）</span><button class="btn btn-ghost btn-sm" data-act="clear">清空</button></div>
+            <div class="cb">
+              ${chosen.map(it => `
+                <button class="pick on" data-act="pick" data-id="${it.id}" style="padding:8px 10px">
+                  <span class="tmb" style="background:${G[it.g]};width:34px;height:34px"></span>
+                  <span class="info"><b style="font-size:12px">${it.title}</b><span class="meta">${accName(it.acc)} ${stateChip(it)}</span></span>
+                  <span class="mark" style="border:0;background:transparent;color:#9ca3af">${I.x('sm')}</span>
+                </button>`).join('')}
+              ${chosen.length===0?'<div class="empty">还没有选择目标<br/>从左侧点击商品加入</div>':''}
+            </div>
+          </div>
+          <div class="col">
+            <div class="ch"><span>本次影响</span></div>
+            <div class="cb" style="padding:14px;font-size:11.5px;color:#4b5563;line-height:2">
+              <div>目标商品：<b>${chosen.length}</b> 个</div>
+              <div>草稿被顶掉：<b style="color:#c2410c">${covered}</b> 个</div>
+              <div>新建草稿：<b>${chosen.length - covered}</b> 个</div>
+              <div style="border-top:1px solid #eef0f3;margin:8px 0;padding-top:8px">复制内容：概览 / 规格与价格 6 条 / 操作流程 4 条 / 售后边界 3 条 / 禁止说法 2 条 / 常见问答 5 条</div>
+              <div style="color:#9ca3af">不会自动发布，目标的已发布版本与历史版本不变。</div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="transfer-foot">
+        <div class="foot-row">
+          <div class="sum">确认后立即覆盖 <b>${chosen.length}</b> 个目标商品的草稿</div>
+          <button class="btn btn-primary" style="padding:13px 22px" ${chosen.length?'':'disabled'} data-act="do-copy">执行覆盖</button>
+        </div>
+      </div>
+    </div>
+  </div>`;
+}
+
+/* ============ 事件 ============ */
+function bind(){
+  const stage = document.getElementById('stage');
+  const sel = stage.querySelector('[data-act="acct"]');
+  if (sel) sel.onchange = e => { S.account = e.target.value; paint(); };
+  const kwInput = stage.querySelector('[data-act="kw"]');
+  if (kwInput) kwInput.oninput = e => {
+    S.keyword = e.target.value; const pos = e.target.selectionStart; paint();
+    const n = document.querySelector('[data-act="kw"]'); if (n) { n.focus(); n.setSelectionRange(pos, pos); }
+  };
+  stage.querySelectorAll('[data-act]').forEach(node => {
+    const act = node.dataset.act;
+    if (act === 'acct' || act === 'kw') return;
+    node.onclick = ev => {
+      ev.stopPropagation();
+      switch (act) {
+        case 'sync':
+          if (S.syncing) return;
+          S.syncing = true; S.menuOpen = false; paint();
+          setTimeout(() => { S.syncing = false; S.lastSync = '刚刚'; paint(); toast(S.account === 'all' ? '列表已刷新' : '商品同步完成，新增 2 个'); }, 1500);
+          break;
+        case 'menu': S.menuOpen = !S.menuOpen; paint(); break;
+        case 'm-local': S.menuOpen = false; paint(); toast('已重新拉取本地商品列表'); break;
+        case 'm-all':
+          S.menuOpen = false; S.syncing = true; paint();
+          setTimeout(() => { S.syncing = false; paint(); toast('3 个账号同步完成，1 个失败已在下方列出'); }, 1800);
+          break;
+        case 'open-transfer': S.transferOpen = true; S.transferTab = 'import'; paint(); break;
+        case 'close-transfer': S.transferOpen = false; paint(); break;
+        case 'tab': S.transferTab = node.dataset.v; S.filter = 'all'; paint(); break;
+        case 'filter': S.filter = node.dataset.v; paint(); break;
+        case 'acctf': S.acctFilter = node.dataset.v; paint(); break;
+        case 'pick-src': S.importPick = node.dataset.id; paint(); break;
+        case 'pick': {
+          const id = node.dataset.id;
+          S.targets = S.targets.includes(id) ? S.targets.filter(x => x !== id) : [...S.targets, id];
+          paint(); break;
+        }
+        case 'add-all': S.targets = ITEMS.filter(i => i.id !== CURRENT.id).map(i => i.id); paint(); break;
+        case 'clear': S.targets = []; paint(); break;
+        case 'do-import': {
+          const src = ITEMS.find(i => i.id === S.importPick);
+          S.transferOpen = false; paint(); toast(`已从「${src.title}」导入档案为当前草稿`); break;
+        }
+        case 'do-copy': {
+          const n = S.targets.length; S.transferOpen = false; S.targets = []; paint();
+          toast(`已覆盖 ${n} 个商品草稿`); break;
+        }
+        default: break;
+      }
+    };
+  });
+  document.getElementById('frame').onclick = () => { if (S.menuOpen) { S.menuOpen = false; paint(); } };
+}
+
+buildNav(); paint();
+</script>
+</body>
+</html>

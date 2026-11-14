@@ -35,6 +35,7 @@ import threading
 from collections import OrderedDict, defaultdict
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 import cookie_manager
 from db_manager import (
     CARD_STOCK_IMPORT_MAX_ITEMS,
@@ -79,7 +80,7 @@ from utils.browser_interaction import (
     InteractionValidationError,
     StaleFrameRevision,
 )
-from utils.xianyu_utils import trans_cookies
+from utils.xianyu_utils import generate_device_id, trans_cookies
 from utils.image_utils import image_manager
 from utils.outbound_http import (
     OutboundRequestError,
@@ -115,6 +116,10 @@ from api_routers import (
     settings_router,
     system_router,
 )
+from invite_bridge import (
+    generate_invite_codes as forward_generate_invite_codes,
+    get_invite_inventory_summary,
+)
 from session_registry import (
     get_session_registry,
     sanitize_log_record,
@@ -141,6 +146,7 @@ from client_browser_login import (
 )
 from utils.xianyu_session_probe import (
     PROBE_RETRYABLE_ERROR,
+    PROBE_VERIFICATION_REQUIRED,
     cookies_to_string as session_cookies_to_string,
     detect_default_browser_user_agent,
     has_core_session_cookies,
@@ -375,6 +381,23 @@ class InviteCreateRequest(BaseModel):
     count: int = 1
     valid_days: int = 30
     note: str = ""
+
+
+class InviteCodeGenerateRequest(BaseModel):
+    count: int = Field(1, ge=1, le=500)
+    validity_unit: Literal["permanent", "months", "days"] = "permanent"
+    validity_value: int = Field(0, ge=0, le=120)
+    shop_limit: int = Field(1, ge=1, le=1000)
+
+    @field_validator("validity_value")
+    @classmethod
+    def validate_validity_value(cls, value: int, info):
+        unit = info.data.get("validity_unit", "permanent")
+        if unit == "permanent" and value != 0:
+            raise ValueError("永久有效时长必须为 0")
+        if unit != "permanent" and value < 1:
+            raise ValueError("限时权益至少为 1")
+        return value
 
 
 class InviteRequiredUpdate(BaseModel):
@@ -2026,6 +2049,7 @@ class NotificationChannelUpdate(BaseModel):
 class MessageNotificationIn(BaseModel):
     channel_id: int
     enabled: bool = True
+    ai_handoff_enabled: Optional[bool] = None
 
 
 class SystemSettingIn(BaseModel):
@@ -2534,9 +2558,13 @@ async def import_client_browser_login(
             cookie.model_dump() for cookie in payload.cookies
         ])
         imported_unb = str(imported_cookies.get("unb") or "").strip()
-        probe = await probe_message_session_async(
-            session_cookies_to_string(imported_cookies),
-            payload.user_agent,
+        login_snapshot = await asyncio.to_thread(
+            _chat_stability_login_snapshot, record.owner_user_id, imported_unb
+        )
+        probe_context = login_snapshot["probe_context"] if login_snapshot else {}
+        probe = await _probe_chat_stability_login(
+            login_snapshot, session_cookies_to_string(imported_cookies),
+            payload.user_agent, probe_context,
         )
         platform_unb = str((probe.cookies or {}).get("unb") or "").strip()
         if not probe.succeeded:
@@ -2579,7 +2607,9 @@ async def import_client_browser_login(
                 "browser_user_agent": payload.user_agent,
                 "cookie_refresh_anchor": now,
                 "item_sync_anchor": now,
+                **({"device_id": probe_context["device_id"]} if login_snapshot else {}),
             },
+            **({"expected_session": login_snapshot} if login_snapshot else {}),
         )
         db_manager.touch_client_browser_device(
             user_id=record.owner_user_id, device_id=payload.device_id
@@ -2629,6 +2659,154 @@ def get_browser_extension_pairing(
         }
     except PairingError as exc:
         raise HTTPException(status_code=exc.http_status, detail=str(exc)) from exc
+
+
+def _browser_import_probe_context(
+    user_id: int, unb: str, *, account_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Resolve the owner's network and preserve the Token/device pair without writes."""
+    account_proxy = None
+    probe_device_id = ""
+    # find_cookie_id_by_unb can backfill legacy rows. An unvalidated import must
+    # only read state; hold the DAL's RLock across ownership and proxy lookup.
+    with db_manager.lock:
+        for candidate_id in db_manager.get_all_cookies(user_id):
+            if account_id is not None and candidate_id != account_id:
+                continue
+            details = db_manager.get_cookie_details(candidate_id) or {}
+            if details.get("user_id") != user_id:
+                continue
+            stored_unb = (
+                str(details.get("xianyu_unb") or "").strip()
+                or str(parse_cookie_string(details.get("value") or "").get("unb") or "").strip()
+            )
+            if not unb or stored_unb != unb:
+                continue
+            account_proxy = db_manager.get_account_proxy_config(candidate_id)
+            live_instances = getattr(cookie_manager.manager, "live_instances", {})
+            live = live_instances.get(candidate_id)
+            if (
+                live is not None
+                and getattr(live, "user_id", None) == user_id
+                and str(getattr(live, "myid", "")) == unb
+                and getattr(live, "cookie_id", None) == candidate_id
+            ):
+                probe_device_id = str(getattr(live, "device_id", "") or "").strip()
+            break
+    return {
+        "proxy": account_proxy,
+        "device_id": probe_device_id or generate_device_id(unb),
+    }
+
+
+def _chat_stability_login_snapshot(
+    user_id: int, unb: str, *, account_id: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Capture an enabled, owned account before a platform await; never log this value."""
+    from services.chat_send_scheduler import chat_stability_policy
+
+    get_setting = getattr(db_manager, "get_system_setting", None)
+    try:
+        raw_setting = get_setting("chat_stability_rollout") if callable(get_setting) else None
+    except Exception:
+        return None
+    try:
+        rollout = json.loads(raw_setting) if isinstance(raw_setting, str) else raw_setting
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(rollout, dict) or rollout.get("mode") != "on":
+        return None
+    if not unb or not callable(getattr(db_manager, "get_all_cookies", None)):
+        return None
+    with db_manager.lock:
+        for candidate_id in db_manager.get_all_cookies(user_id):
+            if account_id is not None and candidate_id != account_id:
+                continue
+            if chat_stability_policy(candidate_id, user_id, db_manager) is None:
+                continue
+            details = db_manager.get_cookie_details(candidate_id) or {}
+            stored_unb = str(details.get("xianyu_unb") or "").strip()
+            cookie_unb = str(parse_cookie_string(details.get("value") or "").get("unb") or "").strip()
+            if details.get("user_id") != user_id or (stored_unb or cookie_unb) != unb:
+                continue
+            if cookie_unb != unb or not isinstance(details.get("cookie_revision"), int):
+                raise ClientBrowserError(
+                    "账号会话版本不完整，请重新检查账号状态",
+                    error_code="session_snapshot_invalid", http_status=409,
+                )
+            context = _browser_import_probe_context(user_id, unb, account_id=candidate_id)
+            return {
+                "account_id": candidate_id, "user_id": user_id, "unb": unb,
+                "cookie_revision": details["cookie_revision"],
+                "stored_unb": stored_unb,
+                "cookie_value": str(details.get("value") or ""),
+                "last_login_at": details.get("last_login_at"),
+                "browser_user_agent": str(details.get("browser_user_agent") or ""),
+                "probe_context": context,
+            }
+    return None
+
+
+async def _probe_chat_stability_login(snapshot, cookie_string, user_agent, context):
+    if snapshot is None:
+        return await probe_message_session_async(cookie_string, user_agent, **context)
+    from services.session_probe_coordinator import coalesce_session_probe
+
+    return await coalesce_session_probe(
+        (snapshot["user_id"], snapshot["account_id"], snapshot["cookie_revision"]),
+        cookie_string, user_agent, context, probe_message_session_async,
+    )
+
+
+def _save_login_against_snapshot(
+    expected: Dict[str, Any], *, user_id: int, cookies_str: str,
+    validated_unb: str, login_method: str, browser_user_agent: str,
+    has_l3_memory: Optional[bool],
+) -> Dict[str, Any]:
+    """Check and save under the existing single-worker DAL lock, without an await."""
+    account_id = expected["account_id"]
+    with db_manager.lock:
+        current = db_manager.get_cookie_details(account_id) or {}
+        if (
+            expected["user_id"] != user_id or expected["unb"] != validated_unb
+            or current.get("user_id") != user_id
+            or current.get("cookie_revision") != expected["cookie_revision"]
+            or str(current.get("xianyu_unb") or "").strip() != expected["stored_unb"]
+            or str(current.get("value") or "") != expected["cookie_value"]
+            or current.get("last_login_at") != expected["last_login_at"]
+            or str(current.get("browser_user_agent") or "") != expected["browser_user_agent"]
+            or db_manager.get_account_proxy_config(account_id) != expected["probe_context"]["proxy"]
+        ):
+            raise ClientBrowserError(
+                "账号已更新，旧验证结果未覆盖当前登录态",
+                error_code="session_changed_during_validation", http_status=409,
+            )
+        renewal = expected.get("renewal_task")
+        if renewal:
+            if login_method != "password" or has_l3_memory is not None:
+                raise ValueError("invalid_renewal_persistence_contract")
+            committed = db_manager.commit_validated_client_renewal(
+                expected, cookie_value=cookies_str, browser_user_agent=browser_user_agent,
+            )
+            if committed.get("state") != "committed":
+                raise ClientBrowserError(
+                    "续期结果未提交，当前登录态已保留",
+                    error_code=committed.get("reason") or "renewal_commit_failed",
+                    http_status=409 if committed.get("state") == "superseded" else 503,
+                )
+            expected["renewal_committed"] = True
+        elif not db_manager.update_cookie_account_info(
+            account_id, cookie_value=cookies_str, user_id=user_id,
+            browser_user_agent=browser_user_agent or None,
+            login_method=login_method, login_validated=True, has_l3_memory=has_l3_memory,
+        ):
+            raise RuntimeError("已验证登录态保存失败")
+        saved = db_manager.get_cookie_details(account_id)
+        db_manager.update_account_session_refresh(
+            account_id, state="success", trigger=f"{normalize_login_method(login_method)}_login",
+            message="登录状态已验证",
+        )
+        return {"account_id": account_id, "cookie_revision": saved["cookie_revision"]}
 
 
 @accounts_router.post("/api/browser-extension/import")
@@ -2681,9 +2859,15 @@ async def import_browser_extension_cookies(
         ]
         imported_cookies = normalize_structured_cookies(raw_records)
         imported_unb = str(imported_cookies.get("unb") or "").strip()
-        probe_result = await probe_message_session_async(
-            session_cookies_to_string(imported_cookies),
-            payload.user_agent,
+        login_snapshot = await asyncio.to_thread(
+            _chat_stability_login_snapshot, record.owner_user_id, imported_unb
+        )
+        probe_context = login_snapshot["probe_context"] if login_snapshot else await asyncio.to_thread(
+            _browser_import_probe_context, record.owner_user_id, imported_unb
+        )
+        probe_result = await _probe_chat_stability_login(
+            login_snapshot, session_cookies_to_string(imported_cookies),
+            payload.user_agent, probe_context,
         )
         platform_unb = str((probe_result.cookies or {}).get("unb") or "").strip()
 
@@ -2700,6 +2884,25 @@ async def import_browser_extension_cookies(
                     f"平台状态检查出现临时异常（{probe_code}），未导入 Cookie，可重试",
                     error_code=error_code,
                     http_status=503,
+                )
+            if (
+                probe_result.status == PROBE_VERIFICATION_REQUIRED
+                and probe_code == "human_verification_required"
+            ):
+                browser_extension_pairings.require_verification(
+                    payload.pairing_id,
+                    message=(
+                        probe_result.message
+                        or "请在闲鱼官方消息页完成人工验证，完成后会自动继续"
+                    ),
+                    error_code=probe_code,
+                )
+                locked = False
+                raise PairingError(
+                    probe_result.message
+                    or "请在闲鱼官方消息页完成人工验证，完成后会自动继续",
+                    error_code=probe_code,
+                    http_status=409,
                 )
             raise PairingError(
                 probe_result.message or f"平台未确认有效登录状态（{probe_code}）",
@@ -2720,11 +2923,13 @@ async def import_browser_extension_cookies(
             browser_user_agent=payload.user_agent,
             runtime_state={
                 "current_token": probe_result.access_token,
+                "device_id": probe_context["device_id"],
                 "last_token_refresh_time": now,
                 "browser_user_agent": payload.user_agent,
                 "cookie_refresh_anchor": now,
                 "item_sync_anchor": now,
             },
+            **({"expected_session": login_snapshot} if login_snapshot else {}),
         )
         safe_status = browser_extension_pairings.succeed(
             payload.pairing_id,
@@ -3068,8 +3273,24 @@ async def complete_client_renewal_task(
         expected_unb = str((db_manager.get_cookie_details(task["account_id"]) or {}).get("xianyu_unb") or "").strip()
         imported_unb = str(imported.get("unb") or "").strip()
         account_proxy = db_manager.get_account_proxy_config(task["account_id"])
-        probe = await probe_message_session_async(
-            session_cookies_to_string(imported), payload.user_agent, proxy=account_proxy
+        login_snapshot = await asyncio.to_thread(
+            _chat_stability_login_snapshot, device["user_id"], expected_unb,
+            account_id=task["account_id"],
+        )
+        probe_context = (
+            login_snapshot["probe_context"] if login_snapshot else {"proxy": account_proxy}
+        )
+        if login_snapshot:
+            if imported_unb != expected_unb:
+                raise ClientBrowserError(
+                    "续期账号身份不匹配", error_code="renewal_identity_mismatch", http_status=409,
+                )
+            login_snapshot["renewal_task"] = {
+                "task_id": task_id, "device_id": payload.device_id,
+                "expected_state": current_task_state,
+            }
+        probe = await _probe_chat_stability_login(
+            login_snapshot, session_cookies_to_string(imported), payload.user_agent, probe_context,
         )
         platform_unb = str((probe.cookies or {}).get("unb") or "").strip()
         if not probe.succeeded or not expected_unb or {expected_unb, imported_unb, platform_unb} != {expected_unb}:
@@ -3087,12 +3308,16 @@ async def complete_client_renewal_task(
                 "current_token": probe.access_token,
                 "last_token_refresh_time": time.time(),
                 "browser_user_agent": payload.user_agent,
+                **({"device_id": probe_context["device_id"]} if login_snapshot else {}),
             },
+            **({"expected_session": login_snapshot} if login_snapshot else {}),
         )
         if account_info["account_id"] != task["account_id"]:
             raise ClientBrowserError(
                 "续期账号落库结果不匹配", error_code="renewal_persist_mismatch"
             )
+        if login_snapshot and login_snapshot.get("renewal_committed"):
+            return {"success": True, "data": {"state": "success"}}
         updated = db_manager.set_client_renewal_task_state(
             user_id=device["user_id"], device_id=payload.device_id,
             task_id=task_id, expected_state=current_task_state, state="success",
@@ -3391,10 +3616,16 @@ async def _update_cookie_manager_after_official_login(
     *,
     is_new_account: bool,
     runtime_state: Optional[Dict[str, Any]] = None,
+    expected_cookie_revision: Optional[int] = None,
 ) -> None:
     """Apply one CookieManager mutation after the database transaction succeeds."""
     manager = cookie_manager.manager
     if manager is None:
+        if expected_cookie_revision is not None:
+            raise ClientBrowserError(
+                "登录态已保存，监听服务暂不可用",
+                error_code="listener_handoff_unavailable", http_status=503,
+            )
         logger.warning(
             f"CookieManager 未初始化，账号 {_masked_identifier(account_id)} "
             "将在服务重启后启动监听"
@@ -3414,9 +3645,21 @@ async def _update_cookie_manager_after_official_login(
             cookies_str,
             save_to_db=False,
             runtime_state=runtime_state,
+            **({
+                "user_id": user_id,
+                "expected_cookie_revision": expected_cookie_revision,
+                "expected_cookie_value": cookies_str,
+            } if expected_cookie_revision is not None else {}),
         )
     if asyncio.isfuture(operation) or asyncio.iscoroutine(operation):
-        await operation
+        operation = await operation
+    if expected_cookie_revision is not None and (
+        not isinstance(operation, dict) or operation.get("status") != "restarted"
+    ):
+        raise ClientBrowserError(
+            "登录态已保存，监听交接尚未完成",
+            error_code="listener_handoff_incomplete", http_status=503,
+        )
 
 
 async def _persist_validated_account_login(
@@ -3427,14 +3670,35 @@ async def _persist_validated_account_login(
     login_method: str = 'unknown',
     browser_user_agent: str = "",
     runtime_state: Optional[Dict[str, Any]] = None,
-    has_l3_memory: bool = False,
+    has_l3_memory: Optional[bool] = None,
+    expected_session: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Persist one platform-validated identity and restart its listener once."""
+    """Persist one platform-validated identity and restart its listener once.
+
+    has_l3_memory 是三态：True=实测「快速进入」可用才置 1；False=实测不可用，
+    如实清掉旧标记；None=本次登录压根没验证过，保持库里原值不动。
+    """
     parsed = trans_cookies(cookies_str)
     cookie_unb = str(parsed.get("unb") or "").strip()
     expected_unb = str(validated_unb or "").strip()
     if not expected_unb or cookie_unb != expected_unb:
         raise ValueError("平台验证身份与 Cookie 身份不一致")
+
+    if expected_session is not None:
+        saved = await asyncio.to_thread(
+            _save_login_against_snapshot, expected_session, user_id=user_id,
+            cookies_str=cookies_str, validated_unb=expected_unb,
+            login_method=login_method, browser_user_agent=browser_user_agent,
+            has_l3_memory=has_l3_memory,
+        )
+        await _update_cookie_manager_after_official_login(
+            saved["account_id"], cookies_str, user_id, is_new_account=False,
+            runtime_state=runtime_state, expected_cookie_revision=saved["cookie_revision"],
+        )
+        return {
+            "account_id": saved["account_id"], "is_new_account": False,
+            "cookie_count": len(parsed),
+        }
 
     canonical_account_id = await asyncio.to_thread(
         db_manager.find_cookie_id_by_unb,
@@ -3460,7 +3724,7 @@ async def _persist_validated_account_login(
         browser_user_agent=browser_user_agent or None,
         login_method=login_method,
         login_validated=True,
-        has_l3_memory=True if has_l3_memory else None,
+        has_l3_memory=has_l3_memory,
     )
     if not update_success:
         raise RuntimeError("已验证登录态保存失败")
@@ -3483,6 +3747,25 @@ async def _persist_validated_account_login(
         "is_new_account": is_new_account,
         "cookie_count": len(parsed),
     }
+
+
+def _schedule_l3_memory_verification(account_id: str) -> None:
+    """给刚晋升档案的账号排一次后台「快速进入」就地验证，结论如实回写。
+
+    没有这一步，官方登录的账号会永远停在 has_l3_memory=0——保活与被动恢复
+    都以该标记为闸门，标 0 就再没有任何路径能把它验回 1，免密续签形同废掉。
+    """
+    manager = cookie_manager.manager
+    schedule = getattr(manager, "schedule_l3_memory_verification", None)
+    if manager is None or not callable(schedule):
+        return
+    try:
+        schedule(account_id)
+    except Exception as exc:
+        logger.warning(
+            f"排程 L3 记忆就地验证失败: {_masked_identifier(account_id)}, "
+            f"error={type(exc).__name__}"
+        )
 
 
 _official_login_completion_locks: Dict[tuple[int, int, str], asyncio.Lock] = {}
@@ -3523,7 +3806,10 @@ async def _complete_official_login_session(
                 else "sms_window" if record.mode == "sms" else "qr"
             ),
             "login_validated": True,
-            "has_l3_memory": True,
+            # 官方登录晋升的浏览器档案确实是真人登录出来的，但「快速进入」
+            # 从没被实测过——固定写 1 正是全系统青色按钮虚亮的第一来源。
+            # 先如实写 0，随后排一次后台就地验证，验过了才由它标回 1。
+            "has_l3_memory": False,
         }
         if record.mode == "password":
             update_kwargs.update({
@@ -3565,6 +3851,7 @@ async def _complete_official_login_session(
                 "item_sync_anchor": now,
             },
         )
+        _schedule_l3_memory_verification(account_id)
     logger.info(
         f"闲鱼官方登录成功，账号已按真实 unb 保存: {_masked_identifier(account_id)}, "
         f"cookie_fields={len(result.cookies)}"
@@ -4131,7 +4418,13 @@ async def check_qr_code_status(session_id: str, current_user: Dict[str, Any] = D
                         'cookie_refresh_anchor': now,
                         'item_sync_anchor': now,
                     },
-                    has_l3_memory=bool(cookies_info.get('has_l3_memory')),
+                    # 建档就地验证的三态结论直接落库：实测通过才标 1，实测
+                    # 不通过如实清零，没验证过则保持原值。
+                    has_l3_memory=(
+                        cookies_info.get('l3_quick_entry_verified')
+                        if cookies_info.get('l3_quick_entry_verified') is not None
+                        else cookies_info.get('has_l3_memory')
+                    ),
                 )
                 status_info['account_info'] = account_info
                 qr_login_manager.mark_persisted(session_id)
@@ -4196,7 +4489,7 @@ async def process_qr_login_cookies(
     current_user: Dict[str, Any],
     *,
     runtime_state: Optional[Dict[str, Any]] = None,
-    has_l3_memory: bool = False,
+    has_l3_memory: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Persist only a Cookie already validated by the API QR manager."""
     return await _persist_validated_account_login(
@@ -4518,6 +4811,7 @@ def set_message_notification(cid: str, notification_data: MessageNotificationIn,
             notification_data.channel_id,
             notification_data.enabled,
             user_id,
+            ai_handoff_enabled=notification_data.ai_handoff_enabled,
         )
         if success:
             return {'msg': 'message notification set'}
@@ -4993,6 +5287,22 @@ def get_registration_admin_status(
             if support_email else '',
         },
     }
+
+
+@admin_router.post('/api/admin/invite-codes/generate')
+async def generate_admin_invite_codes(
+    request: InviteCodeGenerateRequest,
+    admin_user: Dict[str, Any] = Depends(require_admin),
+):
+    payload = {
+        'count': request.count,
+        'validityUnit': request.validity_unit,
+        'validityValue': request.validity_value,
+        'shopLimit': request.shop_limit,
+    }
+    result = await forward_generate_invite_codes(payload)
+    log_with_user('info', f"主控台生成兑换码: count={request.count}, unit={request.validity_unit}, shop_limit={request.shop_limit}", admin_user)
+    return result
 
 
 @admin_router.post('/api/admin/registration/invites')
@@ -6915,6 +7225,8 @@ class AIProviderProfileCreate(BaseModel):
     base_url: str = Field(default="", max_length=2048)
     api_key: str = Field(default="", max_length=8192)
     default_model: str = Field(default="", max_length=AI_MODEL_NAME_MAX_LENGTH)
+    # 留空＝该平台不支持图片；不给默认值，避免新建平台即自动开启视觉。
+    vision_model: str = Field(default="", max_length=AI_MODEL_NAME_MAX_LENGTH)
     models: List[str] = Field(default_factory=list, max_length=500)
     is_default: bool = False
 
@@ -6927,6 +7239,10 @@ class AIProviderProfileUpdate(BaseModel):
     api_key: str = Field(default="", max_length=8192)
     api_key_action: str = Field(default="keep", max_length=20)
     default_model: Optional[str] = Field(
+        default=None,
+        max_length=AI_MODEL_NAME_MAX_LENGTH,
+    )
+    vision_model: Optional[str] = Field(
         default=None,
         max_length=AI_MODEL_NAME_MAX_LENGTH,
     )
@@ -7029,6 +7345,41 @@ class AITrainingRuleStatusRequest(BaseModel):
     enabled: bool
 
 
+class AIFaqImportRequest(BaseModel):
+    """任务书 6 产出的候选 JSON（{generated_at, source_window_days, entries:[…]}）或直接给 entries。"""
+    entries: List[Dict[str, Any]] = Field(default_factory=list)
+    generated_at: str = ""
+    source_window_days: int = 0
+
+
+class AIFaqEntryUpdateRequest(BaseModel):
+    question: Optional[str] = None
+    phrasings: Optional[List[str]] = None
+    answers: Optional[Dict[str, str]] = None
+    intent: Optional[str] = None
+
+
+class AIFaqCopyRequest(BaseModel):
+    """把路径账号的条目复制到其他账号（任务书 9）；publish=True 时目标条目直接发布。"""
+    entry_ids: List[int] = Field(default_factory=list)
+    target_cookie_ids: List[str] = Field(default_factory=list)
+    publish: bool = False
+
+
+class AIFaqImportFromRequest(BaseModel):
+    """从其他账号把条目导入到路径账号（任务书 9）；publish=True 时导入即发布。"""
+    source_cookie_id: str
+    entry_ids: List[int] = Field(default_factory=list)
+    publish: bool = False
+
+
+class AIFaqBatchRequest(BaseModel):
+    """批量动作：publish / reject / draft / set_answer_star / set_intent（后两者需 value）。"""
+    entry_ids: List[int] = Field(default_factory=list)
+    action: str
+    value: Optional[str] = None
+
+
 class AIItemKnowledgeDraftRequest(BaseModel):
     profile: Dict[str, Any] = Field(default_factory=dict)
 
@@ -7050,11 +7401,15 @@ class AIItemKnowledgeCopyRequest(BaseModel):
     targets: List[AIItemKnowledgeTargetRef] = Field(default_factory=list)
     # Kept for older clients. Copying always replaces target drafts.
     overwrite: bool = True
+    # 覆盖目标草稿后立即在每个目标上发布新版本（AI 随即启用新档案）。
+    publish: bool = False
 
 
 class AIItemKnowledgeImportRequest(BaseModel):
     source_cookie_id: str
     source_item_id: str
+    # 导入后立即发布为当前商品新版本（AI 随即启用新档案）。
+    publish: bool = False
 
 
 def _mask_secret(value: str) -> str:
@@ -7288,6 +7643,9 @@ def _normalize_provider_payload(data: Dict[str, Any]) -> Dict[str, Any]:
         'provider_type': provider_type,
         'base_url': base_url,
         'default_model': default_model,
+        # 故意不套用 default_model 那套 `or preset_data[...]` 回退：
+        # 空是合法语义（该平台无视觉），回填会让每个预设平台一保存就自动开启视觉。
+        'vision_model': str(data.get('vision_model') or '').strip(),
     }
     if 'models' in data:
         normalized['models'] = normalize_provider_models(data.get('models'))
@@ -8026,6 +8384,160 @@ def set_ai_training_rule_status(cookie_id: str, rule_id: int, request: AITrainin
     return {"message": "训练规则状态已更新"}
 
 
+# ---- AI 问答直答（FAQ）审核接口：与 /ai-training-rules 同级，鉴权同 _ensure_ai_cookie_access ----
+@ai_router.get("/ai-faq/{cookie_id}")
+def list_ai_faq_entries(cookie_id: str, status: str = Query(default=''),
+                        current_user: Dict[str, Any] = Depends(get_current_user)):
+    _ensure_ai_cookie_access(cookie_id, current_user)
+    status_value = str(status or '').strip().lower()
+    if status_value and status_value not in db_manager.AI_FAQ_STATUSES:
+        raise HTTPException(status_code=400, detail='status 只能是 draft / published / rejected')
+    entries = db_manager.list_ai_faq_entries(cookie_id, status_value)
+    return {"cookie_id": cookie_id, "status": status_value, "entries": entries, "total": len(entries)}
+
+
+@ai_router.post("/ai-faq/{cookie_id}/import")
+def import_ai_faq_entries(cookie_id: str, request: AIFaqImportRequest,
+                          current_user: Dict[str, Any] = Depends(get_current_user)):
+    _ensure_ai_cookie_access(cookie_id, current_user)
+    if not request.entries:
+        raise HTTPException(status_code=400, detail='没有可导入的条目')
+    try:
+        counts = db_manager.import_ai_faq_entries(cookie_id, request.entries)
+    except Exception as e:
+        logger.error(f"导入FAQ候选异常: {type(e).__name__}")
+        raise HTTPException(status_code=500, detail="导入FAQ候选失败")
+    return {"message": "FAQ 候选已导入为草稿", **counts}
+
+
+@ai_router.put("/ai-faq/{cookie_id}/{entry_id}")
+def update_ai_faq_entry(cookie_id: str, entry_id: int, request: AIFaqEntryUpdateRequest,
+                        current_user: Dict[str, Any] = Depends(get_current_user)):
+    _ensure_ai_cookie_access(cookie_id, current_user)
+    if request.question is None and request.phrasings is None and request.answers is None and request.intent is None:
+        raise HTTPException(status_code=400, detail='没有可更新的字段')
+    try:
+        updated = db_manager.update_ai_faq_entry(
+            cookie_id, entry_id,
+            question=request.question, phrasings=request.phrasings,
+            answers=request.answers, intent=request.intent,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    if not updated:
+        raise HTTPException(status_code=404, detail='FAQ 条目不存在')
+    return {"message": "FAQ 条目已更新"}
+
+
+def _set_ai_faq_status(cookie_id: str, entry_id: int, status: str, current_user: Dict[str, Any]):
+    _ensure_ai_cookie_access(cookie_id, current_user)
+    try:
+        changed = db_manager.set_ai_faq_entry_status(cookie_id, entry_id, status)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    if not changed:
+        raise HTTPException(status_code=404, detail='FAQ 条目不存在')
+    return {"message": f"FAQ 条目已{'发布' if status == 'published' else '拒绝'}", "status": status}
+
+
+@ai_router.post("/ai-faq/{cookie_id}/{entry_id}/publish")
+def publish_ai_faq_entry(cookie_id: str, entry_id: int, current_user: Dict[str, Any] = Depends(get_current_user)):
+    return _set_ai_faq_status(cookie_id, entry_id, 'published', current_user)
+
+
+@ai_router.post("/ai-faq/{cookie_id}/{entry_id}/reject")
+def reject_ai_faq_entry(cookie_id: str, entry_id: int, current_user: Dict[str, Any] = Depends(get_current_user)):
+    return _set_ai_faq_status(cookie_id, entry_id, 'rejected', current_user)
+
+
+# ---- FAQ 跨账号搬运与批量（任务书 9）：源与每个目标账号逐个过 _ensure_ai_cookie_access，任一 403 在写库前抛出 ----
+_AI_FAQ_BATCH_STATUS_ACTIONS = {'publish': 'published', 'reject': 'rejected', 'draft': 'draft'}
+
+
+def _faq_transfer_message(result: Dict[str, Any], publish: bool, verb: str) -> str:
+    copied = int(result.get('copied') or 0)
+    skipped = int(result.get('skipped') or 0)
+    message = f"已{verb}{'并发布' if publish else '为草稿'} {copied} 条"
+    if skipped:
+        message += f"，目标已有同题条目 {skipped} 条未覆盖"
+    return message
+
+
+@ai_router.post("/ai-faq/{cookie_id}/copy")
+def copy_ai_faq_entries(cookie_id: str, request: AIFaqCopyRequest,
+                        current_user: Dict[str, Any] = Depends(get_current_user)):
+    _ensure_ai_cookie_access(cookie_id, current_user)
+    if not request.entry_ids:
+        raise HTTPException(status_code=400, detail='请选择要复制的条目')
+    targets: List[str] = []
+    for value in request.target_cookie_ids:
+        target = str(value or '').strip()
+        if target and target != cookie_id and target not in targets:
+            targets.append(target)
+    if not targets:
+        raise HTTPException(status_code=400, detail='请选择至少一个其他账号作为目标')
+    # 跨账号目标逐个校验归属，越权边界不放宽；全部通过后才写库。
+    for target in targets:
+        _ensure_ai_cookie_access(target, current_user)
+    try:
+        result = db_manager.copy_ai_faq_entries(cookie_id, request.entry_ids, targets, publish=request.publish)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"message": _faq_transfer_message(result, request.publish, '复制'), **result}
+
+
+@ai_router.post("/ai-faq/{cookie_id}/import-from")
+def import_ai_faq_entries_from(cookie_id: str, request: AIFaqImportFromRequest,
+                               current_user: Dict[str, Any] = Depends(get_current_user)):
+    _ensure_ai_cookie_access(cookie_id, current_user)
+    source_cookie_id = str(request.source_cookie_id or '').strip()
+    if not source_cookie_id:
+        raise HTTPException(status_code=400, detail='请选择来源账号')
+    if source_cookie_id == cookie_id:
+        raise HTTPException(status_code=400, detail='来源账号不能是当前账号')
+    if not request.entry_ids:
+        raise HTTPException(status_code=400, detail='请选择要导入的条目')
+    _ensure_ai_cookie_access(source_cookie_id, current_user)
+    try:
+        result = db_manager.copy_ai_faq_entries(source_cookie_id, request.entry_ids, [cookie_id], publish=request.publish)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"message": _faq_transfer_message(result, request.publish, '导入'), **result}
+
+
+@ai_router.post("/ai-faq/{cookie_id}/batch")
+def batch_ai_faq_entries(cookie_id: str, request: AIFaqBatchRequest,
+                         current_user: Dict[str, Any] = Depends(get_current_user)):
+    _ensure_ai_cookie_access(cookie_id, current_user)
+    if not request.entry_ids:
+        raise HTTPException(status_code=400, detail='请选择条目')
+    action = str(request.action or '').strip().lower()
+    try:
+        if action in _AI_FAQ_BATCH_STATUS_ACTIONS:
+            result = db_manager.batch_set_ai_faq_status(cookie_id, request.entry_ids, _AI_FAQ_BATCH_STATUS_ACTIONS[action])
+            label = {'publish': '发布', 'reject': '拒绝', 'draft': '撤回为待审核'}[action]
+            message = f"已{label} {result['updated']} 条"
+            if result.get('skipped_empty_answers'):
+                message += f"，答案为空跳过 {result['skipped_empty_answers']} 条"
+        elif action == 'set_answer_star':
+            if not str(request.value or '').strip():
+                raise HTTPException(status_code=400, detail='通用答案不能为空')
+            result = db_manager.batch_update_ai_faq_entries(cookie_id, request.entry_ids, answers_star=request.value)
+            message = f"已为 {result['updated']} 条补上通用答案"
+        elif action == 'set_intent':
+            if not str(request.value or '').strip():
+                raise HTTPException(status_code=400, detail='意图不能为空')
+            result = db_manager.batch_update_ai_faq_entries(cookie_id, request.entry_ids, intent=request.value)
+            message = f"已为 {result['updated']} 条改意图"
+        else:
+            raise HTTPException(status_code=400, detail='action 只能是 publish / reject / draft / set_answer_star / set_intent')
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    if result.get('not_found'):
+        message += f"，{result['not_found']} 条不存在"
+    return {"message": message, "action": action, **result}
+
+
 @ai_router.get("/ai-item-knowledge/{cookie_id}/{item_id}")
 def get_ai_item_knowledge(cookie_id: str, item_id: str, current_user: Dict[str, Any] = Depends(get_current_user)):
     item = _get_ai_knowledge_item(cookie_id, item_id, current_user)
@@ -8089,11 +8601,15 @@ def copy_ai_item_knowledge(cookie_id: str, item_id: str, request: AIItemKnowledg
             _ensure_ai_cookie_access(target_cookie_id, current_user)
     try:
         result = db_manager.copy_ai_item_knowledge_draft_to_targets(
-            cookie_id, item_id, target_pairs
+            cookie_id, item_id, target_pairs, publish=request.publish
         )
+        copied_count = len(result['copied_item_ids'])
         return {
             **result,
-            'message': f"已覆盖 {len(result['copied_item_ids'])} 个商品草稿",
+            'message': (
+                f"已覆盖并发布 {copied_count} 个商品档案"
+                if request.publish else f"已覆盖 {copied_count} 个商品草稿"
+            ),
         }
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -8112,10 +8628,14 @@ def import_ai_item_knowledge(cookie_id: str, item_id: str, request: AIItemKnowle
     _get_ai_knowledge_item(source_cookie_id, source_item_id, current_user)
     try:
         result = db_manager.import_ai_item_knowledge_draft(
-            cookie_id, item_id, source_cookie_id, source_item_id
+            cookie_id, item_id, source_cookie_id, source_item_id,
+            publish=request.publish,
         )
         return {
-            'message': '已导入为当前商品草稿，确认无误后再发布',
+            'message': (
+                '已导入并发布为当前商品档案' if request.publish
+                else '已导入为当前商品草稿，确认无误后再发布'
+            ),
             'source_kind': result['source_kind'],
             **_item_knowledge_payload(cookie_id, item_id, item),
         }
@@ -8208,21 +8728,53 @@ def _remove_account_verification_images(cookie_id: str) -> None:
         remove_verification_image(str(image_path))
 
 
+CLIENT_RENEWAL_TASK_MESSAGES = {
+    'pending': '等待绑定的当前设备领取续期任务',
+    'claimed': '当前设备已领取任务，正在自动完成登录续期',
+    'action_required': '请在当前设备已打开的页面完成一次人工验证',
+    'validating': '正在校验续期结果',
+}
+
+
 def _current_session_refresh_status(cookie_id: str) -> Dict[str, Any]:
     refresh_status = db_manager.get_account_session_refresh(cookie_id)
     state = refresh_status.get('state')
     registry_active = active_refresh_registry.is_active(cookie_id)
     if state in {'refreshing', 'verification_required'} and not registry_active:
-        _remove_account_verification_images(cookie_id)
-        db_manager.update_account_session_refresh(
-            cookie_id,
-            state='action_required',
-            trigger=refresh_status.get('trigger') or 'automatic',
-            message='需要手动开始一次验证，当前没有正在运行的官方浏览器',
-            error_code='browser_session_missing',
-        )
-        refresh_status = db_manager.get_account_session_refresh(cookie_id)
-        state = refresh_status.get('state')
+        # 客户端设备续期的浏览器跑在用户自己的 Chrome 插件里，服务端注册表永远
+        # 是空的，不能据此判定「没人在验证」（2026-08-31：刚发起就被翻成
+        # action_required）。真正的事实来源是 client_renewal_tasks。
+        client_task = db_manager.get_active_client_renewal_task(cookie_id)
+        if client_task:
+            # 只读投影：状态页每天被轮询上千次，这里不回写，避免写放大，
+            # 也避免与插件并发上报的任务状态互相覆盖。
+            refresh_status['client_renewal_task_state'] = client_task['state']
+            refresh_status['message'] = CLIENT_RENEWAL_TASK_MESSAGES.get(
+                client_task['state'], refresh_status.get('message') or ''
+            )
+        else:
+            client_device_pending = (
+                str(refresh_status.get('error_code') or '')
+                == 'client_device_renewal_pending'
+            )
+            _remove_account_verification_images(cookie_id)
+            db_manager.update_account_session_refresh(
+                cookie_id,
+                state='action_required',
+                trigger=refresh_status.get('trigger') or 'automatic',
+                message=(
+                    '绑定的当前设备没有在有效期内完成续期，请重新发起'
+                    if client_device_pending
+                    else '需要手动开始一次验证，当前没有正在运行的官方浏览器'
+                ),
+                error_code=(
+                    'client_device_renewal_unclaimed'
+                    if client_device_pending
+                    else 'browser_session_missing'
+                ),
+            )
+            refresh_status = db_manager.get_account_session_refresh(cookie_id)
+            state = refresh_status.get('state')
     if (
         state in {'refreshing', 'verification_required'}
         and registry_active
@@ -9268,7 +9820,7 @@ def _dashboard_period(
     end_date: Optional[str],
 ) -> Dict[str, str]:
     try:
-        end = datetime.strptime(end_date, "%Y-%m-%d").date() if end_date else datetime.now().date()
+        end = datetime.strptime(end_date, "%Y-%m-%d").date() if end_date else datetime.now(ZoneInfo("Asia/Shanghai")).date()
         if range_key == "custom":
             if not start_date or not end_date:
                 raise ValueError("自定义时间范围需要开始和结束日期")
@@ -9294,9 +9846,79 @@ def _dashboard_period(
     }
 
 
+DASHBOARD_CARD_IDS = (
+    "overview", "daily_trend", "timing", "product_performance", "action_queue",
+    "orders", "site_overview", "buyer_behavior", "account_contribution", "item_traffic",
+)
+DASHBOARD_LAYOUT_KEY = "dashboard_layout_v1"
+
+
+def _default_dashboard_layout(is_admin: bool) -> Dict[str, Any]:
+    visible = {"overview", "daily_trend", "timing", "product_performance", "action_queue", "orders"}
+    if is_admin:
+        visible.add("site_overview")
+    return {
+        "version": 1,
+        "cards": [{"id": card_id, "visible": card_id in visible} for card_id in DASHBOARD_CARD_IDS],
+    }
+
+
+def _normalize_dashboard_layout(raw: Any, is_admin: bool) -> Dict[str, Any]:
+    default = _default_dashboard_layout(is_admin)
+    if not isinstance(raw, dict) or raw.get("version") != 1 or not isinstance(raw.get("cards"), list):
+        return default
+    supplied = {}
+    for card in raw["cards"]:
+        if not isinstance(card, dict) or card.get("id") not in DASHBOARD_CARD_IDS:
+            raise HTTPException(status_code=400, detail="看板布局包含未知模块")
+        card_id = card["id"]
+        if card_id in supplied:
+            raise HTTPException(status_code=400, detail="看板布局包含重复模块")
+        supplied[card_id] = bool(card.get("visible", True))
+    result = {
+        "version": 1,
+        "cards": [{"id": card_id, "visible": supplied.get(card_id, card_id in {c["id"] for c in default["cards"] if c["visible"]})}
+                  for card_id in DASHBOARD_CARD_IDS],
+    }
+    if not is_admin:
+        for card in result["cards"]:
+            if card["id"] == "site_overview":
+                card["visible"] = False
+    return result
+
+
+@orders_router.get('/api/dashboard/layout')
+def get_dashboard_layout(current_user: Dict[str, Any] = Depends(get_current_user)):
+    is_admin = bool(current_user.get("is_admin") or current_user.get("username") == "admin")
+    setting = db_manager.get_user_setting(current_user["user_id"], DASHBOARD_LAYOUT_KEY)
+    if not setting:
+        return _default_dashboard_layout(is_admin)
+    try:
+        raw = json.loads(setting.get("value") or "")
+        return _normalize_dashboard_layout(raw, is_admin)
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return _default_dashboard_layout(is_admin)
+
+
+@orders_router.put('/api/dashboard/layout')
+def put_dashboard_layout(payload: Dict[str, Any], current_user: Dict[str, Any] = Depends(get_current_user)):
+    is_admin = bool(current_user.get("is_admin") or current_user.get("username") == "admin")
+    normalized = _normalize_dashboard_layout(payload, is_admin)
+    if not db_manager.set_user_setting(
+        current_user["user_id"], DASHBOARD_LAYOUT_KEY, json.dumps(normalized, ensure_ascii=False), "仪表盘模块布局",
+    ):
+        raise HTTPException(status_code=500, detail="看板布局保存失败")
+    return normalized
+
+
+@orders_router.get('/api/dashboard/inventory')
+async def get_dashboard_inventory(_: Dict[str, Any] = Depends(require_admin)):
+    return await get_invite_inventory_summary()
+
+
 @orders_router.get('/api/dashboard/summary')
 def get_dashboard_summary(
-    range_key: Literal['today', 'yesterday', '3days', '7days', '30days', 'custom'] = Query('7days', alias='range'),
+    range_key: Literal['today', 'yesterday', '3days', '7days', '30days', 'custom'] = Query('today', alias='range'),
     start_date: Optional[str] = None,
     end_date: Optional[str] = None,
     current_user: Dict[str, Any] = Depends(get_current_user),
@@ -9350,7 +9972,7 @@ def get_dashboard_summary(
 
 @orders_router.get('/api/dashboard/global-summary')
 def get_dashboard_global_summary(
-    range_key: Literal['today', 'yesterday', '3days', '7days', '30days', 'custom'] = Query('7days', alias='range'),
+    range_key: Literal['today', 'yesterday', '3days', '7days', '30days', 'custom'] = Query('today', alias='range'),
     start_date: Optional[str] = None,
     end_date: Optional[str] = None,
     _: Dict[str, Any] = Depends(get_current_user),
@@ -9384,7 +10006,7 @@ def get_dashboard_global_summary(
 
 @admin_router.get('/api/admin/dashboard/agents')
 def get_admin_agent_summary(
-    range_key: Literal['today', 'yesterday', '3days', '7days', '30days', 'custom'] = Query('7days', alias='range'),
+    range_key: Literal['today', 'yesterday', '3days', '7days', '30days', 'custom'] = Query('today', alias='range'),
     start_date: Optional[str] = None,
     end_date: Optional[str] = None,
     _: Dict[str, Any] = Depends(require_admin),
@@ -11944,6 +12566,14 @@ async def catch_all_route(path: str):
     return await serve_frontend()
 
 
+from support_api import install as install_support_routes
+install_support_routes(content_router, get_current_user, lambda: db_manager)
+from ai_reply_feedback_api import install as install_reply_feedback_routes
+install_reply_feedback_routes(ai_router, get_current_user, lambda: db_manager)
+from ai_reply_delivery_api import install as install_reply_delivery_routes
+install_reply_delivery_routes(ai_router, get_current_user, lambda: db_manager)
+from settlement_api import install as install_settlement_routes
+install_settlement_routes(orders_router, get_current_user, lambda: db_manager)
 include_domain_routers(app)
 
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import time
 from typing import Any, Mapping, Optional
 from urllib.parse import quote, unquote, urlparse
 
@@ -15,6 +16,11 @@ _PROFILE_LOCK_MARKERS = ("processsingleton", "singletonlock")
 _SUPPORTED_PROXY_SCHEMES = ("http", "https")
 _IP_PATTERN = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 _DEFAULT_IP_ECHO_URL = "https://myip.ipip.net"
+
+# 与 xianyu_session_probe 同语义：隧道空闲后掐首个 CONNECT 属瞬时故障，退避后换新
+# 连接重试即通；超时不重试，避免把 timeout 预算翻倍。
+_EGRESS_PROBE_ATTEMPTS = 3
+_EGRESS_RETRY_BACKOFF_SECONDS = 0.5
 
 
 def chromium_sandbox_enabled() -> bool:
@@ -217,15 +223,23 @@ def probe_proxy_egress(
         or _DEFAULT_IP_ECHO_URL
     ).strip()
     proxy_url = proxy_url_with_auth(normalized)
-    try:
-        with httpx.Client(timeout=timeout, proxy=proxy_url, follow_redirects=True) as client:
-            response = client.get(echo)
-        ip = _extract_ip(response.text)
-        if ip:
-            return {"ok": True, "ip": ip, "status": "ok", "error": ""}
-        return {"ok": False, "ip": "", "status": "no_ip", "error": response.text.strip()[:200]}
-    except Exception as exc:  # noqa: BLE001 - self-check must never raise into launch path
-        return {"ok": False, "ip": "", "status": "error", "error": type(exc).__name__}
+    transport_retryable = (httpx.NetworkError, httpx.ProxyError, httpx.RemoteProtocolError)
+    last_error = ""
+    for attempt in range(_EGRESS_PROBE_ATTEMPTS):
+        try:
+            with httpx.Client(timeout=timeout, proxy=proxy_url, follow_redirects=True) as client:
+                response = client.get(echo)
+            ip = _extract_ip(response.text)
+            if ip:
+                return {"ok": True, "ip": ip, "status": "ok", "error": ""}
+            return {"ok": False, "ip": "", "status": "no_ip", "error": response.text.strip()[:200]}
+        except transport_retryable as exc:
+            last_error = type(exc).__name__
+            if attempt + 1 < _EGRESS_PROBE_ATTEMPTS:
+                time.sleep(_EGRESS_RETRY_BACKOFF_SECONDS)
+        except Exception as exc:  # noqa: BLE001 - self-check must never raise into launch path
+            return {"ok": False, "ip": "", "status": "error", "error": type(exc).__name__}
+    return {"ok": False, "ip": "", "status": "error", "error": last_error}
 
 
 def classify_browser_launch_error(error: BaseException) -> str:

@@ -6,6 +6,8 @@ import type {
   ApiResponse,
   BuyerBehaviorAnalytics,
   DashboardSummary,
+  DashboardInventory,
+  DashboardLayout,
   GlobalDashboardSummary,
   ItemMetricStatus,
   ItemPerformanceAnalytics,
@@ -153,6 +155,18 @@ export const getDashboardSummary = async (params: {
   end_date?: string;
 }, signal?: AbortSignal): Promise<DashboardSummary> => {
   return get('/api/dashboard/summary', params, signal);
+};
+
+export const getDashboardInventory = async (signal?: AbortSignal): Promise<DashboardInventory> => {
+  return get('/api/dashboard/inventory', undefined, signal);
+};
+
+export const getDashboardLayout = async (signal?: AbortSignal): Promise<DashboardLayout> => {
+  return get('/api/dashboard/layout', undefined, signal);
+};
+
+export const saveDashboardLayout = async (layout: DashboardLayout): Promise<DashboardLayout> => {
+  return put('/api/dashboard/layout', layout);
 };
 
 export const getGlobalDashboardSummary = async (params: {

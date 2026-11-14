@@ -2017,6 +2017,55 @@ def _account_proxy_v1(cursor: sqlite3.Cursor, _db_path: str) -> None:
     _add_column(cursor, "cookies", "proxy_last_check_at REAL")
 
 
+def _ai_provider_vision_model_v1(cursor: sqlite3.Cursor, _db_path: str) -> None:
+    """Per-provider vision model name for modality-based routing.
+
+    留空表示该平台不支持图片：带图请求不下载图片、直接走既有降级，
+    所以这里不给任何默认模型名，避免升级即全量开启视觉。
+    """
+    table_exists = cursor.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ai_provider_profiles'"
+    ).fetchone()
+    if not table_exists:
+        return
+    _add_column(cursor, "ai_provider_profiles", "vision_model TEXT NOT NULL DEFAULT ''")
+
+
+AI_FAQ_ENTRIES_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS ai_faq_entries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    cookie_id TEXT NOT NULL,
+    item_id TEXT NOT NULL DEFAULT '',
+    question TEXT NOT NULL,
+    phrasings_json TEXT NOT NULL DEFAULT '[]',
+    intent TEXT NOT NULL DEFAULT 'default',
+    answers_json TEXT NOT NULL DEFAULT '{}',
+    status TEXT NOT NULL CHECK(status IN ('draft', 'published', 'rejected')) DEFAULT 'draft',
+    source TEXT NOT NULL DEFAULT 'mined',
+    evidence_json TEXT NOT NULL DEFAULT '{}',
+    hit_count INTEGER NOT NULL DEFAULT 0,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    published_at TIMESTAMP,
+    UNIQUE(cookie_id, item_id, question)
+)
+"""
+AI_FAQ_ENTRIES_INDEX_SQL = """
+CREATE INDEX IF NOT EXISTS idx_ai_faq_entries_lookup
+ON ai_faq_entries(cookie_id, status)
+"""
+
+
+def _ai_faq_entries_v1(cursor: sqlite3.Cursor, _db_path: str) -> None:
+    """「买家问法 × 订单阶段 → 答案」FAQ 直答条目表（任务书 7）。
+
+    条目一律以 draft 导入，只有后台人工发布（published）的条目才参与运行时匹配；
+    没有 published 条目时分发链路行为与今天完全相同。
+    """
+    cursor.execute(AI_FAQ_ENTRIES_TABLE_SQL)
+    cursor.execute(AI_FAQ_ENTRIES_INDEX_SQL)
+
+
 MIGRATIONS: Sequence[Migration] = (
     Migration("2026070501", "security_credentials_v1", _security_credentials_v1),
     Migration("2026070502", "runtime_sessions_v1", _runtime_sessions_v1),
@@ -2164,7 +2213,81 @@ MIGRATIONS: Sequence[Migration] = (
         "account_proxy_v1",
         _account_proxy_v1,
     ),
+    Migration(
+        "2026090101",
+        "ai_provider_vision_model_v1",
+        _ai_provider_vision_model_v1,
+    ),
+    Migration(
+        "2026090201",
+        "ai_faq_entries_v1",
+        _ai_faq_entries_v1,
+    ),
 )
+
+
+from support_handoff import migrate as _support_handoff_v1
+MIGRATIONS = (*MIGRATIONS, Migration('2026091301', 'support_handoff_v1', _support_handoff_v1))
+
+
+def _support_context_state_v2(cursor: sqlite3.Cursor, db_path: str) -> None:
+    """Extend the existing support context for AI session facts and diagnosis state."""
+    _support_handoff_v1(cursor, db_path)
+
+
+MIGRATIONS = (*MIGRATIONS, Migration('2026091302', 'support_context_state_v2', _support_context_state_v2))
+
+
+from services.ai_conversation_state import migrate as _ai_conversation_quality_v1
+from services.ai_reply_delivery import migrate as _ai_reply_delivery_v1
+from services.ai_reply_feedback import migrate as _ai_reply_feedback_v1
+from services.settlement import migrate as _settlement_center_v1
+
+
+def _ai_conversation_quality_feedback_v1(cursor: sqlite3.Cursor, db_path: str) -> None:
+    # Earlier development databases already recorded 1401 before pending-event
+    # columns were added.  The additive installer repairs those columns too.
+    _ai_conversation_quality_v1(cursor, db_path)
+    _ai_reply_feedback_v1(cursor, db_path)
+
+
+def _ai_reply_repair_v1(cursor: sqlite3.Cursor, db_path: str) -> None:
+    # 1502 只做追加式升级：先重跑会话状态安装器，修补已经记录 1403 的开发库，
+    # 再安装独立投递恢复账本，不覆盖任何旧业务表内容。
+    _ai_conversation_quality_v1(cursor, db_path)
+    _ai_reply_delivery_v1(cursor, db_path)
+
+
+MIGRATIONS = (
+    *MIGRATIONS,
+    Migration('2026091401', 'ai_conversation_quality_v1', _ai_conversation_quality_v1),
+    # Separate additive version also upgrades development DBs that already ran
+    # the earlier conversation-state migration before feedback was connected.
+    Migration('2026091402', 'ai_reply_feedback_v1', _ai_conversation_quality_feedback_v1),
+    # Development databases may already have 1402 in their ledger. Re-running
+    # both additive installers adds pending-generation and conflict-confirmation
+    # fields without assuming an earlier migration will execute again.
+    Migration('2026091403', 'ai_quality_review_evidence_v2', _ai_conversation_quality_feedback_v1),
+    Migration('2026091501', 'settlement_center_v1', _settlement_center_v1),
+    Migration('2026091502', 'ai_reply_repair_v1', _ai_reply_repair_v1),
+)
+
+def _settlement_monthly_v1(cursor: sqlite3.Cursor, db_path: str) -> None:
+    # 只追加月累计读数与确认依据，不改写历史账单、收款或账号配置。
+    from services.settlement_monthly import migrate
+
+    migrate(cursor, db_path)
+
+MIGRATIONS = (*MIGRATIONS, Migration('2026091601', 'settlement_monthly_v1', _settlement_monthly_v1))
+
+
+def _ai_reply_recovery_v1(cursor: sqlite3.Cursor, db_path: str) -> None:
+    # 只添加新聊天恢复账本，不回填旧消息，也不导入旧额度/资格迁移。
+    from services.ai_reply_recovery import migrate
+    migrate(cursor, db_path)
+
+
+MIGRATIONS = (*MIGRATIONS, Migration('2026091602', 'ai_reply_recovery_v1', _ai_reply_recovery_v1))
 
 
 class MigrationRunner:

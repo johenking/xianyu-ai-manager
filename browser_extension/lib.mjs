@@ -109,6 +109,22 @@ export function formatConsoleError(result, status) {
   return `监控台返回 ${status}`;
 }
 
+export function consoleErrorCode(result) {
+  const detail = result?.detail;
+  if (detail && typeof detail === 'object' && !Array.isArray(detail)) {
+    return String(detail.code || '');
+  }
+  return String(result?.error_code || result?.code || '');
+}
+
+export function isHumanVerificationResponse(result) {
+  return consoleErrorCode(result) === 'human_verification_required';
+}
+
+export function isRetryableConsoleResponse(result, status) {
+  return Number(status) === 503 || consoleErrorCode(result) === 'session_probe_retryable';
+}
+
 export function serializeCookie(cookie) {
   const serialized = {
     name: String(cookie.name || ''),

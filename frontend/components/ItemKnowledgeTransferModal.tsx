@@ -27,8 +27,10 @@ interface ItemKnowledgeTransferModalProps {
   initialTab?: TransferTab;
   /** 当前草稿有未保存修改；分发前会先调用 onBeforeDistribute */
   dirty?: boolean;
+  /** 当前草稿里待确认AI内容条数；>0 时不允许勾选「覆盖后直接发布」 */
+  pendingCount?: number;
   onBeforeDistribute?: () => Promise<void>;
-  onImported: (profile: AIItemKnowledgeProfile) => void;
+  onImported: (profile: AIItemKnowledgeProfile & { message?: string }) => void;
   onDistributed?: () => void;
   onClose: () => void;
 }
@@ -50,7 +52,7 @@ const KnowledgeBadge: React.FC<{ item: Item }> = ({ item }) => {
 };
 
 const ItemKnowledgeTransferModal: React.FC<ItemKnowledgeTransferModalProps> = ({
-  item, canDistribute, initialTab = 'import', dirty = false,
+  item, canDistribute, initialTab = 'import', dirty = false, pendingCount = 0,
   onBeforeDistribute, onImported, onDistributed, onClose,
 }) => {
   const [tab, setTab] = useState<TransferTab>(initialTab);
@@ -63,6 +65,13 @@ const ItemKnowledgeTransferModal: React.FC<ItemKnowledgeTransferModalProps> = ({
   const [distributeFilter, setDistributeFilter] = useState<DistributeFilter>('all');
   const [importSource, setImportSource] = useState<Item | null>(null);
   const [targetKeys, setTargetKeys] = useState<string[]>([]);
+  const [publishAfterCopy, setPublishAfterCopy] = useState(false);
+  const [publishAfterImport, setPublishAfterImport] = useState(false);
+
+  // 档案回到待确认状态（例如分发前保存草稿引入 pending）时强制退出发布模式
+  useEffect(() => {
+    if (pendingCount > 0) setPublishAfterCopy(false);
+  }, [pendingCount]);
 
   const keyOf = (candidate: Item) => `${candidate.cookie_id}::${candidate.item_id}`;
 
@@ -132,11 +141,21 @@ const ItemKnowledgeTransferModal: React.FC<ItemKnowledgeTransferModalProps> = ({
 
   const runImport = async () => {
     if (!importSource) return;
-    // 当前商品已有档案内容时导入是破坏性覆盖，按约定先二次确认
-    if (canDistribute) {
+    const sourceName = importSource.item_title || importSource.item_id;
+    if (publishAfterImport) {
+      // 发布模式：一个确认框同时承担覆盖提醒和立即生效提醒
+      const confirmed = await confirmDialog({
+        title: '导入并直接发布',
+        message: `将用「${sourceName}」的档案整份替换当前商品草稿，并立即发布为新版本，AI 立即按新档案回复买家；历史版本可随时回滚。`,
+        confirmText: '导入并发布',
+        tone: 'danger',
+      });
+      if (!confirmed) return;
+    } else if (canDistribute) {
+      // 当前商品已有档案内容时导入是破坏性覆盖，按约定先二次确认
       const confirmed = await confirmDialog({
         title: '覆盖当前草稿',
-        message: `将用「${importSource.item_title || importSource.item_id}」的档案整份替换当前商品草稿；已发布版本与历史版本不受影响。`,
+        message: `将用「${sourceName}」的档案整份替换当前商品草稿；已发布版本与历史版本不受影响。`,
         confirmText: '导入并覆盖',
         tone: 'danger',
       });
@@ -147,7 +166,7 @@ const ItemKnowledgeTransferModal: React.FC<ItemKnowledgeTransferModalProps> = ({
       const result = await importAIItemKnowledge(item.cookie_id, item.item_id, {
         cookie_id: importSource.cookie_id,
         item_id: importSource.item_id,
-      });
+      }, { publish: publishAfterImport });
       const sourceLabel = result.source_kind === 'published' ? '已发布版本' : '草稿';
       onImported(result);
       pushToast('success', `${result.message || '已导入为当前商品草稿'}（来源：${sourceLabel}）`);
@@ -161,7 +180,17 @@ const ItemKnowledgeTransferModal: React.FC<ItemKnowledgeTransferModalProps> = ({
 
   const runDistribute = async () => {
     if (selectedTargets.length === 0) return;
-    if (targetsWithKnowledge > 0) {
+    if (publishAfterCopy) {
+      // 发布模式：无论目标有没有旧档案都必须确认，因为发布立即改变 AI 行为
+      const overwriteNote = targetsWithKnowledge > 0 ? `其中 ${targetsWithKnowledge} 个已有档案将被覆盖，` : '';
+      const confirmed = await confirmDialog({
+        title: '覆盖并直接发布',
+        message: `将把当前档案覆盖到所选 ${selectedTargets.length} 个商品并立即发布为各自的新版本，${overwriteNote}AI 立即按新档案回复买家；历史版本可随时回滚。`,
+        confirmText: '覆盖并发布',
+        tone: 'danger',
+      });
+      if (!confirmed) return;
+    } else if (targetsWithKnowledge > 0) {
       const confirmed = await confirmDialog({
         title: '覆盖已有档案',
         message: `所选目标中有 ${targetsWithKnowledge} 个已有档案，其草稿将被当前档案覆盖；各自的已发布版本不受影响。`,
@@ -175,13 +204,15 @@ const ItemKnowledgeTransferModal: React.FC<ItemKnowledgeTransferModalProps> = ({
       if (dirty && onBeforeDistribute) await onBeforeDistribute();
       const result = await copyAIItemKnowledge(item.cookie_id, item.item_id, selectedTargets.map(
         (candidate) => ({ cookie_id: candidate.cookie_id, item_id: candidate.item_id })
-      ));
+      ), { publish: publishAfterCopy });
       const copiedCount = result.copied_count ?? result.copied_item_ids.length;
       const missingCount = result.missing_count ?? result.missing_item_ids.length;
+      const publishedCount = result.published_count ?? 0;
       const sourceLabel = result.source_kind === 'published' ? '已发布版本' : '草稿';
       const details = [
         `来源：${sourceLabel}`,
         `已覆盖 ${copiedCount}`,
+        publishedCount > 0 ? `已发布 ${publishedCount}` : '',
         missingCount > 0 ? `不存在 ${missingCount}` : '',
       ].filter(Boolean).join('，');
       pushToast('success', `${result.message}（${details}）`);
@@ -274,8 +305,12 @@ const ItemKnowledgeTransferModal: React.FC<ItemKnowledgeTransferModalProps> = ({
 
           <div className="rounded-2xl bg-gray-50 px-4 py-3 text-xs leading-5 text-gray-600">
             {tab === 'import'
-              ? '把别人的档案搬进来：选一个来源商品，它的档案会成为当前商品的草稿，当前草稿被整份替换。已发布版本和历史版本不受影响，导入后仍需你确认并手动发布。'
-              : '把当前档案发出去：选中的目标商品草稿会被本档案覆盖，不会自动发布，目标的已发布版本与历史版本保持不变。'}
+              ? (publishAfterImport
+                ? '把别人的档案搬进来并立即启用：来源档案整份替换当前草稿并直接发布为新版本，AI 马上按新档案回复买家；历史版本可随时回滚。'
+                : '把别人的档案搬进来：选一个来源商品，它的档案会成为当前商品的草稿，当前草稿被整份替换。已发布版本和历史版本不受影响，导入后仍需你确认并手动发布。')
+              : (publishAfterCopy
+                ? '把当前档案发出去并立即启用：选中的目标商品会被本档案覆盖并各自发布新版本，AI 马上按新档案回复买家；历史版本可随时回滚。'
+                : '把当前档案发出去：选中的目标商品草稿会被本档案覆盖，不会自动发布，目标的已发布版本与历史版本保持不变。')}
             {tab === 'distribute' && dirty && (
               <span className="mt-1 block font-bold text-orange-700">当前草稿有未保存修改，执行复制时会先保存当前草稿。</span>
             )}
@@ -392,26 +427,59 @@ const ItemKnowledgeTransferModal: React.FC<ItemKnowledgeTransferModalProps> = ({
         <div className="modal-footer flex w-full items-center justify-between gap-4">
           {tab === 'import' ? (
             <>
-              <div className="min-w-0 text-xs text-gray-500">
-                {importSource
-                  ? <>将取用「{importSource.item_title || importSource.item_id}」的{knowledgeStateOf(importSource) === 'published' ? '已发布版本' : '草稿'}，覆盖当前商品草稿</>
-                  : '先在上面选一个来源商品'}
+              <div className="min-w-0 flex-1 space-y-1.5 text-xs text-gray-500">
+                <div>
+                  {importSource
+                    ? <>将取用「{importSource.item_title || importSource.item_id}」的{knowledgeStateOf(importSource) === 'published' ? '已发布版本' : '草稿'}，覆盖当前商品草稿</>
+                    : '先在上面选一个来源商品'}
+                </div>
+                <label className="flex w-fit cursor-pointer items-center gap-1.5 font-bold text-gray-700">
+                  <input
+                    type="checkbox"
+                    aria-label="导入后直接发布"
+                    checked={publishAfterImport}
+                    onChange={(event) => setPublishAfterImport(event.target.checked)}
+                    className="h-3.5 w-3.5 shrink-0 accent-gray-900"
+                  />
+                  导入后直接发布
+                  <span className="font-normal text-gray-400">AI 立即按新档案回复</span>
+                </label>
               </div>
               <button
                 onClick={() => void runImport()}
                 disabled={!importSource || working}
                 className="ios-btn-primary shrink-0 rounded-2xl px-5 py-3 text-sm font-bold disabled:opacity-40"
               >
-                {working ? '导入中…' : '导入为当前商品草稿'}
+                {working
+                  ? (publishAfterImport ? '发布中…' : '导入中…')
+                  : (publishAfterImport ? '导入并发布为当前档案' : '导入为当前商品草稿')}
               </button>
             </>
           ) : (
             <>
-              <div className="min-w-0 text-xs text-gray-500">
-                已选 <b className="text-gray-900">{selectedTargets.length}</b> 个目标
-                {targetsWithKnowledge > 0 && (
-                  <span className="ml-1 font-bold text-orange-700">其中 {targetsWithKnowledge} 个已有档案，草稿会被覆盖</span>
-                )}
+              <div className="min-w-0 flex-1 space-y-1.5 text-xs text-gray-500">
+                <div>
+                  已选 <b className="text-gray-900">{selectedTargets.length}</b> 个目标
+                  {targetsWithKnowledge > 0 && (
+                    <span className="ml-1 font-bold text-orange-700">其中 {targetsWithKnowledge} 个已有档案，草稿会被覆盖</span>
+                  )}
+                </div>
+                <label className={`flex w-fit items-center gap-1.5 font-bold ${
+                  pendingCount > 0 ? 'cursor-not-allowed text-gray-300' : 'cursor-pointer text-gray-700'
+                }`}>
+                  <input
+                    type="checkbox"
+                    aria-label="覆盖后直接发布"
+                    checked={publishAfterCopy}
+                    disabled={pendingCount > 0}
+                    onChange={(event) => setPublishAfterCopy(event.target.checked)}
+                    className="h-3.5 w-3.5 shrink-0 accent-gray-900"
+                  />
+                  覆盖后直接发布
+                  {pendingCount > 0
+                    ? <span className="font-bold text-orange-700">还有 {pendingCount} 条待确认的AI内容，先在档案页处理后才能直接发布</span>
+                    : <span className="font-normal text-gray-400">AI 立即按新档案回复</span>}
+                </label>
               </div>
               <button
                 onClick={() => void runDistribute()}
@@ -419,8 +487,10 @@ const ItemKnowledgeTransferModal: React.FC<ItemKnowledgeTransferModalProps> = ({
                 className="ios-btn-primary shrink-0 rounded-2xl px-5 py-3 text-sm font-bold disabled:opacity-40"
               >
                 {working
-                  ? '覆盖中…'
-                  : `${dirty ? '保存草稿并' : ''}覆盖所选 ${selectedTargets.length} 个商品草稿`}
+                  ? (publishAfterCopy ? '发布中…' : '覆盖中…')
+                  : `${dirty ? '保存草稿并' : ''}${publishAfterCopy
+                    ? `覆盖并发布所选 ${selectedTargets.length} 个商品档案`
+                    : `覆盖所选 ${selectedTargets.length} 个商品草稿`}`}
               </button>
             </>
           )}

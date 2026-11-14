@@ -32,6 +32,9 @@ from delivery_stage_metrics import (
 
 invite_bridge_router = APIRouter(tags=["invite-bridge"])
 _seen_nonces: Dict[str, float] = {}
+_inventory_cache: Optional[Dict[str, Any]] = None
+_inventory_cache_at = 0.0
+_inventory_cache_lock = asyncio.Lock()
 
 
 def _truthy(value: str) -> bool:
@@ -61,6 +64,24 @@ def _canonical(value: Any) -> str:
 def _is_provisional_chat(chat_id: str) -> bool:
     """Synthetic direct references are placeholders until a real IM cid exists."""
     return str(chat_id or "").strip().startswith("direct:")
+
+
+_MESSAGE_PREWRITE_NOT_SENT = "message_not_sent_prewrite"
+_RETRYABLE_PREWRITE_MESSAGE_ERRORS = frozenset(
+    {
+        "direct_conversation_not_submitted",
+        _MESSAGE_PREWRITE_NOT_SENT,
+    }
+)
+
+
+def _is_retryable_prewrite_message_failure(operation: Dict[str, Any]) -> bool:
+    """Only reopen message operations whose platform write provably never started."""
+    return (
+        str(operation.get("status") or "") == "failed"
+        and str(operation.get("last_error") or "")
+        in _RETRYABLE_PREWRITE_MESSAGE_ERRORS
+    )
 
 
 def _opaque_ref(value: Any) -> str:
@@ -426,7 +447,83 @@ async def _send_order_event_to_invite(payload: Dict[str, Any]) -> Dict[str, Any]
         except HTTPException:
             raise
         except (aiohttp.ClientError, TimeoutError) as exc:
-            raise HTTPException(status_code=502, detail="invite order event request failed") from exc
+                raise HTTPException(status_code=502, detail="invite order event request failed") from exc
+
+
+async def generate_invite_codes(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Forward the admin-only issuance action to the invite service over HMAC."""
+    base_url = os.getenv("XIANYU_INVITE_BASE_URL", "").strip()
+    secret = _bridge_secret()
+    if not base_url or not secret or not bridge_enabled():
+        raise HTTPException(status_code=503, detail="invite code bridge is not configured")
+    url = base_url.rstrip("/") + "/internal/main-console/codes/generate"
+    timeout = aiohttp.ClientTimeout(total=float(os.getenv("XIANYU_INVITE_TIMEOUT_SECONDS", "20")))
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        try:
+            async with session.post(url, headers=_signature_headers(payload, secret), data=_canonical(payload)) as response:
+                text = await response.text()
+                try:
+                    result = json.loads(text) if text else {}
+                except ValueError:
+                    result = {"message": text[:200]}
+                if response.status >= 400:
+                    raise HTTPException(status_code=502, detail=f"invite code generation returned {response.status}")
+                return result
+        except HTTPException:
+            raise
+        except (aiohttp.ClientError, TimeoutError) as exc:
+            raise HTTPException(status_code=502, detail="invite code generation request failed") from exc
+
+
+async def get_invite_inventory_summary() -> Dict[str, Any]:
+    """Read the invite service's available-code count with a short-lived cache."""
+    global _inventory_cache, _inventory_cache_at
+    base_url = os.getenv("XIANYU_INVITE_BASE_URL", "").strip()
+    secret = _bridge_secret()
+    if not base_url or not secret or not bridge_enabled():
+        return {
+            "available": None,
+            "checked_at": None,
+            "state": "not_configured",
+            "source": "invite_fulfillment",
+        }
+    async with _inventory_cache_lock:
+        now = time.monotonic()
+        if _inventory_cache and now - _inventory_cache_at < 30:
+            return dict(_inventory_cache)
+        url = base_url.rstrip("/") + "/internal/main-console/inventory-summary"
+        timeout = aiohttp.ClientTimeout(total=float(os.getenv("XIANYU_INVITE_TIMEOUT_SECONDS", "20")))
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.post(url, headers=_signature_headers({}, secret), data=_canonical({})) as response:
+                    text = await response.text()
+                    if response.status >= 400:
+                        raise RuntimeError(f"inventory bridge returned {response.status}")
+                    result = json.loads(text) if text else {}
+            available = result.get("available")
+            if isinstance(available, bool) or not isinstance(available, (int, float)):
+                raise ValueError("inventory response missing available count")
+            checked_at = str(result.get("checkedAt") or result.get("checked_at") or "") or None
+            _inventory_cache = {
+                "available": int(available),
+                "checked_at": checked_at,
+                "state": "ready",
+                "source": "invite_fulfillment",
+            }
+            _inventory_cache_at = now
+            return dict(_inventory_cache)
+        except Exception as exc:
+            logger.warning("查询兑换中心库存失败: {}", type(exc).__name__)
+            if _inventory_cache:
+                stale = dict(_inventory_cache)
+                stale["state"] = "stale"
+                return stale
+            return {
+                "available": None,
+                "checked_at": None,
+                "state": "error",
+                "source": "invite_fulfillment",
+            }
 
 
 @invite_bridge_router.post("/internal/invite/order-events")
@@ -446,10 +543,7 @@ async def send_invite_message(request: Request, body: SendMessageRequest):
     await _verify_request(request, payload)
     operation, created = _begin_operation(body.operation_key, "message", body.order_id, body.cookie_id, payload)
     if not created:
-        retryable_prewrite_failure = (
-            operation["status"] == "failed"
-            and operation.get("last_error") == "direct_conversation_not_submitted"
-        )
+        retryable_prewrite_failure = _is_retryable_prewrite_message_failure(operation)
         retryable_identity_transition = (
             body.operation_key.startswith("fulfillment-message-")
             and operation["status"] == "needs_review"
@@ -558,12 +652,23 @@ async def send_invite_message(request: Request, body: SendMessageRequest):
         return operation_response
     except Exception as exc:
         from XianyuAutoAsync import DirectMessageNotSubmitted
+        from services.chat_send_scheduler import NotSent
 
         if isinstance(exc, DirectMessageNotSubmitted):
             return _set_operation(
                 body.operation_key,
                 "failed",
                 error="direct_conversation_not_submitted",
+            )
+        if isinstance(exc, NotSent):
+            # NotSent is raised only when the scheduler proves the send callable
+            # never started.  Persist a stable pre-write marker so the same
+            # idempotency key may be retried safely; never broaden this to
+            # timeout/socket/unknown exceptions because those may be post-write.
+            return _set_operation(
+                body.operation_key,
+                "failed",
+                error=_MESSAGE_PREWRITE_NOT_SENT,
             )
         return _set_operation(body.operation_key, "ambiguous", provider_ref=body.operation_key, error=f"message write outcome unknown: {type(exc).__name__}")
 

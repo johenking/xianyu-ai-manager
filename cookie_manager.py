@@ -356,6 +356,73 @@ class CookieManager:
             }
         return await live._execute_l3_keepalive(manual=True)
 
+    async def verify_l3_memory(
+        self,
+        cookie_id: str,
+        *,
+        delay: float = 5.0,
+        wait_seconds: float = 30.0,
+    ) -> Dict[str, Any]:
+        """对刚晋升档案的账号做一次「快速进入」就地验证，结论如实回写。
+
+        复用监听实例的 `_reseed_l3_memory`：它会用当前会话把档案重新种一遍、
+        就地验证、如实标记 has_l3_memory，验证若顺带换发了新会话，还会经交接
+        门禁把新会话交给监听。这里只负责等监听起来再调它——官方登录刚建号时
+        listener 是异步拉起的，抢在它之前调用会拿不到实例。
+        """
+        if delay > 0:
+            await asyncio.sleep(delay)
+        deadline = time.time() + max(0.0, wait_seconds)
+        live = self.live_instances.get(cookie_id)
+        while live is None and time.time() < deadline:
+            await asyncio.sleep(1)
+            live = self.live_instances.get(cookie_id)
+        if live is None:
+            logger.info(
+                f"【{_mask_cookie_id(cookie_id)}】监听未就绪，跳过 L3 记忆就地验证"
+            )
+            return {
+                "ok": False,
+                "code": "listener_not_running",
+                "message": "账号监听未在运行，未做记忆验证",
+            }
+        details = await asyncio.to_thread(db_manager.get_cookie_details, cookie_id)
+        profile_unb = str((details or {}).get("xianyu_unb") or "").strip()
+        if not profile_unb:
+            return {
+                "ok": False,
+                "code": "no_unb",
+                "message": "该账号缺少稳定身份标识，无法验证记忆",
+            }
+        await live._reseed_l3_memory(profile_unb)
+        return {"ok": True, "code": "verified", "message": "记忆就地验证已完成"}
+
+    def schedule_l3_memory_verification(
+        self,
+        cookie_id: str,
+        *,
+        delay: float = 5.0,
+    ) -> None:
+        """即发即忘地排一次记忆验证：登录响应绝不为这几十秒的浏览器验证买单。"""
+
+        async def _run() -> None:
+            try:
+                await self.verify_l3_memory(cookie_id, delay=delay)
+            except Exception as exc:
+                logger.warning(
+                    f"【{_mask_cookie_id(cookie_id)}】L3 记忆就地验证异常: "
+                    f"{type(exc).__name__}"
+                )
+
+        try:
+            current_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            current_loop = None
+        if current_loop is not None and current_loop is self.loop:
+            self.loop.create_task(_run())
+        else:
+            asyncio.run_coroutine_threadsafe(_run(), self.loop)
+
     def request_manual_l3_refresh(self, cookie_id: str) -> Dict[str, Any]:
         """线程安全入口：供不在本管理器事件循环内的调用方使用。"""
         try:
@@ -490,6 +557,18 @@ class CookieManager:
                 db_manager.get_cookie_details,
                 cookie_id,
             )
+            # Reject a stale login handoff before it can cancel a newer listener.
+            # Keep the second check below for updates made during old-task shutdown.
+            if expected_cookie_revision is not None and (
+                not cookie_info
+                or int(cookie_info.get("cookie_revision", -1)) != int(expected_cookie_revision)
+                or (user_id is not None and cookie_info.get("user_id") != user_id)
+                or (
+                    expected_cookie_value is not None
+                    and str(cookie_info.get("value") or "") != str(expected_cookie_value)
+                )
+            ):
+                return {"status": "superseded", "cookie_id": cookie_id}
             original_user_id = user_id if user_id is not None else (
                 cookie_info.get("user_id") if cookie_info else None
             )
@@ -533,6 +612,7 @@ class CookieManager:
                         not latest_cookie_info
                         or int(latest_cookie_info.get("cookie_revision", -1))
                         != int(expected_cookie_revision)
+                        or latest_cookie_info.get("user_id") != original_user_id
                         or (
                             expected_cookie_value is not None
                             and str(latest_cookie_info.get("value") or "")

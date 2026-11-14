@@ -104,6 +104,8 @@ export interface AIProviderProfile {
   preset: string;
   base_url: string;
   default_model: string;
+  /** 留空表示该平台不支持图片：带图请求不下载图片，直接走既有降级。 */
+  vision_model: string;
   models: string[];
   models_cached_at?: number | null;
   models_cache_fresh?: boolean;

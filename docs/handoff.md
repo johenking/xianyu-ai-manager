@@ -1,5 +1,295 @@
 # Handoff
 
+## 当前生产：法国鱼登录失效强提醒已闭环（2026-10-01）
+
+App-A 已于 2026-10-01 03:00:00 UTC 原子切换到 `xianyu-ai-manager:france-login-alert-20261001T025717Z`，镜像 ID `sha256:364d94da8fd5a52cd807e7b7267d87f68e6861f69eefcd2cf1cc5e020b7905e9`。该版本继承下方正确的合并仪表盘与 AI 长文本修复，只在法国鱼登录强提醒路径中增加 `webhook + provider=flashduty` 兼容；前端、数据库结构和其他账号逻辑不变。
+
+法国鱼现已绑定启用的飞书自定义机器人和 Flashduty 标准告警；原 Bark 绑定保持禁用，邮件与 QQ 邮箱不参与。分派策略为立即通知、2 分钟未关闭且未认领时语音、再过 3 分钟仍未处理时有限语音一次。Flashduty 的“认领／处理中”只停止升级，不代表账号恢复；只有消息 Token、WebSocket 注册、初始同步、`getState` 与 `ackDiff` 全部通过后才发送飞书恢复和同一 `alert_key` 的 `Ok`。
+
+2026-10-01 11:06:22（中国时间）完成不破坏真实登录态的合成 `Critical → Ok` 验收：飞书首报与恢复均 HTTP 200，Flashduty 打开与恢复成功，完整经过 2 分钟和总计约 5 分钟升级时间窗，最终事件 `closed`。平台只能证明升级规则执行，实际电话响铃／接通仍以手机通话记录为准。法国鱼当前会话 `success`，默认回复关闭、`reply_once=0`、AI 开启、关键词 5 条；不要从下方 9 月固定回复历史阶段推断当前配置。
+
+完整机制与复用步骤见[账号登录失效强提醒](account-login-strong-alert.md)，发布证据见[通道绑定与全链路验收](../outputs/france-alert-channel-bind-20261001/verification-record.md)。回退目录为 `/opt/app-suite-cloud/releases/cutover-20260827/_rollback/france-login-alert-20261001T025717Z/`，回退不恢复整库，执行前需重新取得授权并核对新鲜状态。
+
+## 继承基线：合并仪表盘＋仅 AI 长文本 JSON 修复（2026-09-27）
+
+前一轮 AI 修复错误地从运行中的后端镜像派生，覆盖掉了单独持久化的最新前端，导致用户要求的整块运营概览退回分开布局。2026-09-27 05:17:12 UTC 当时已纠正到基线镜像 `xianyu-ai-manager:ai-json-fix-combined-dashboard-20260927T0408Z`，ID `sha256:2b64a57adbf753627660ffb83f94dc26f72e5ed6cf9b74d70e64a14c19c566bd`，严格以正确的 `dashboard-daily-seven-20260921-52a5` 完整镜像为基底，仅覆盖 `/app/ai_reply_engine.py`。该基线现由本页首节的 2026-10-01 强提醒镜像继承，不再是运行身份。
+
+基底与候选各有987个 `/app` 文件，完整摘要比较只有 `ai_reply_engine.py` 一项变化；前端 `index.html`、资源代际清单、入口 `index-5_VQD1E7.js` 和全部其他后端文件均与合并仪表盘正式版本一致。两个公网首页 SHA-256 都为 `0e21b82864edb97a3a956019d39af7723536b0c962cc39fbccf877453e47e8c5`，恢复日期、营收、四指标、趋势和洞察处于同一运营概览卡片。
+
+保留的唯一业务修复是：普通中文长概览不需要改成 JSON；系统原样保留概览，模型不再重复长文，输出预算由900增至2400，结构不完整只重试一次，最终错误不再暴露 `line / column / char`。活跃容器完整商品档案回归28/28通过，未调用真实模型或发送买家消息。
+
+新容器 healthy、restart0；本机18091及两个正式域名 readiness 均为200，迁移仍为 `2026091602`。环境、挂载以及 cookies、AI设置、固定回复、平台、系统设置、商品档案和版本表前后摘要完全相同。完整证据见[纠正记录](../outputs/ai-json-fix-combined-dashboard-20260927/verification-record.md)，云端回滚位于 `/home/ubuntu/ai-json-fix-combined-dashboard-20260927T0408Z/rollback.sh`，目标是正确的纯合并仪表盘基线，不会回到错误的分开布局，也不恢复数据库。
+
+## 当前前端基线：整体概览默认今天，每日订单图独立近七天（由上方现役镜像继承）
+
+用户截图明确要求把顶部运营概览作为一个整体恢复，不能把日期控制、营收、四项指标、趋势和峰谷洞察拆成独立卡片。这覆盖前一版“概览与趋势独立排版”的展示设计，但不回退布局云端保存修复，也不改默认今天。
+
+前端源发布 `dashboard-daily-seven-20260921-52a5` 于2026-09-21 19:32:32（东八区）完成，修复每日图误用顶部today范围的问题：每日图独立取今天往前六天共七天，今天固定第七列；小时分布、顶部默认今天、整块概览源码和结算云端填写均保留。该前端现在由上方 `ai-json-fix-combined-dashboard-20260927T0408Z` 原样继承；原发布时的运行容器 `dashboard-layout-today-20260921-52a5-r2` 与启动时间仅作历史证据，不再代表当前运行身份。完整133份冻结源、持久镜像、当前入口和静态回退统一见 `outputs/frontend-current-release.json`，证据见 `outputs/dashboard-daily-seven-20260921-52a5/verification-record.md`。123项前端回归、类型与构建通过，七日原始订单独立分桶与实际生产聚合逐日一致；真实管理员页面七列与API一致，顶部切昨天仍保留近七天。不要用旧源或旧发布脚本覆盖当前运行。
+
+本次只修改2份仪表盘组件和1份回归测试，其他128份源保留最新结算云端草稿与400/422输入修正分支。114项前端测试、TypeScript和Vite构建通过；旧资源保留，673份运行代码/静态文件匹配预期。桌面保持概览左右分栏，手机上下排列但仍是一块；编辑器不再提供单独趋势模块，日期仍由用户手动切换。`daily_trend` 保留作接口兼容，其他用户布局不自动重置。
+
+发布不生成或消耗库存、不操作订单、账单、收款、AI或账号设置。验收先使用合成接口，再检查真实管理员页面；生产布局测试后的自动恢复发现较新的并发排版，保护门禁拒绝覆盖，保留了更新后的布局。旧版本与完整失败/验证过程保留在本次证据及前序发布单元，最终Neat Freak结果见本次 `neat-closeout/closeout.md`。
+
+## 首次上线记录：结算填写云端保存（2026-09-21）
+
+用户明确要求完成并部署云端填写。`settlement-cloud-drafts-20260921T100633Z` 已于北京时间18:10:36完成一次 App-A 重建；镜像 ID `sha256:2a03cba864583fb03879326e8f43990d252651f1c3a0033bf80c6f4db33e834d`，入口 `index-UgaHO1XA.js`、结算分包 `SettlementCenter-DW9j8D3v.js`，healthy/restart0，迁移仍 `2026091602`。App-B所有运行实例、环境/挂载/端口/启动参数不变，部署前后结算表摘要一致；未代填或确认真实账单、未登记收款。
+
+当前用户/账号/固定账期的未确认填写通过新 GET/PUT `/api/settlements/monthly/drafts` 接口存入现有 `user_settings` 命名空间，不改表结构。输入停顿后自动保存，页面和编辑弹窗展示同步状态；跨设备重新进入/刷新后读取云端。版本条件写入、原请求重试、身份切换保护、失败本地兜底、旧localStorage/sessionStorage迁移和显式冲突选择均保留。云端草稿不能当作正式累计基准，不能生成账单或收款；上期未确认显示已保存累计提示，确认后21→28→月底继续自动差分，月初基准0，付款不影响基准推进。结果不明的账单确认/合并收款仍沿用原本地安全重试机制，不把它们描述为云端草稿同步。
+
+以现场 `dashboard-inventory-release-20260921` 镜像 `4f19ea...` 为基底：先把该冻结源中遗留的默认7days对齐到现网today，并逐字节复现线上 `0093505f...` HTML与 `index-5r_jNPVR.js`，再只改2份既有结算源/测试并新增4份结算文件；其余121份冻结源不变。后端仅替换 `settlement_api.py`、新增 `services/settlement_drafts.py`。470份原有镜像文件未变，旧静态资源全部保留；不得把此前过期的9月20日release pointer或未发布的仪表盘恢复候选当作当前来源。
+
+冻结源TypeScript、33项前端与候选镜像28项后端回归通过；Ego实际构建页面在断网、无生产卷合成API上验证独立存储恢复、窄屏刷新、并发冲突与显式恢复，账单/收款新增0。两个公网各51个静态资源共102项SHA核验通过，电脑/手机UA同新入口、ready1602、新接口匿名401。上线样本2838行/心跳146行/Traceback与致命错误0；不把窄屏仿真当真机iPhone键盘验收。
+
+首次上线使用的127份源、镜像和回退仅作历史；当前131份最终合并源统一由 `outputs/frontend-current-release.json` 与 `outputs/settlement-cloud-drafts-20260921/verification-record.md` 路由。回滚 `_rollback/settlement-cloud-drafts-20260921T100633Z/rollback.sh` 已通过只读检查，要求 `AUTHORIZE_ROLLBACK=1`，只退至本次前的9月21日镜像，不恢复旧库；生产数据库备份在持久卷 `/app/backups/settlement-cloud-drafts-20260921T100633Z`。本次未执行回滚，未重启服务器或其他应用。
+
+## 历史：全白事故修复＋结算两项正式落地（2026-09-20）
+
+2026-09-20 19:39 左右上线的结算 r2 把入口改为 `index-persist-r2.js`，但仪表盘等懒加载分包仍导入旧 `index-Bq9ZFHEH.js`，同一页面加载了两套 React 运行时，触发 React #321 / invalid hook call，随后根节点被清空，因此电脑和手机共同出现全白。后端、数据库和账号数据当时仍健康；本次不恢复旧数据，也不修改真实账单、收款、账号或 AI 配置。
+
+12:22:18 UTC（北京时间20:22:18）已切换到 `settlement-coherent-fix-20260920T122042Z`，镜像 `xianyu-ai-manager:settlement-coherent-fix-20260920T122042Z`，固定ID `sha256:380cdf65ab388ca73b222f8db8028d0b0498e3e3e59e068a87049cb7a95f9002`。当前入口 `index-DQXHaZqP.js`、结算分包 `SettlementCenter-Dt1LZ0lN.js`，只存在一套运行时；容器running/healthy、restart0、OOM=false，迁移仍`2026091602`。双公网各43个非HTML资源逐一匹配候选SHA-256，浏览器实测账号页、结算中心与管理员“兑换码生成”均正常渲染，未再出现React或应用错误。
+
+结算两项现已真正落地：①同一已验证用户、同一账期、同一账号的未完成累计擦亮填写与月结算确认恢复信息改用`localStorage`，兼容读取原`sessionStorage`，因此同一浏览器关闭标签页或浏览器后重新打开仍可恢复；清除网站数据或换设备不承诺同步。②合作人“收到钱了”金额取“合作人汇总未收”与“当前已确认账单未收”的较大值，避免汇总暂时为0时错误禁用按钮。结果不明的合并收款请求仍按原安全边界保存在`sessionStorage`，仅保证同一标签页刷新恢复。
+
+候选以当天17:48的`main-console-entitlement-20260920`完整版本为基底，仅修改`MonthlyWorkspace.tsx`及其测试；21/21定向测试、类型、2418模块正式构建、39个JS语法与完整依赖图通过。完整121份构建源、补丁、浏览器/公网/数据库证据和回退见[本次验证记录](../outputs/settlement-coherent-fix-20260920/verification/verification-record.md)，当前来源统一由`outputs/frontend-current-release.json`路由。
+
+部署过程需如实保留：回退入口预检最初写成`CHECK_ONLY=1 sudo ...`，环境变量未透传，切换前意外短暂重载了一次已知可用的17:48基线，随后再完成最终候选切换，因此实际发生两次短重载；两次均健康，最终实例以上述12:22:18 UTC启动时间为准。现已用`sudo env CHECK_ONLY=1 ...`复核回退入口通过。默认回退目标是17:48完整可用版本，不回到白屏r2，且不恢复数据库。
+
+## 历史固定回复阶段：小小杂货铺＋法国鱼（2026-09-17）
+
+本节记录 2026-09-17 的历史阶段：当时法国鱼曾改成与小小杂货铺相同的“无论收到什么都固定回复”模式，并使用新的法国鱼商品链接。`france-unified-reply-20260917T082424Z`于08:39 UTC原子上线：生产源码固定回复白名单由1个扩大为2个获准账号；法国鱼新增主固定回复、AI从开改为关、原5条文本关键词全部改为同一文案。该状态已被本页 2026-10-01 新鲜生产回读取代；当前法国鱼为默认回复关闭、AI开启、`reply_once=0`、关键词5条，不得重跑旧固定回复脚本恢复历史配置。
+
+固定回复能力最初由`xianyu-ai-manager:france-unified-reply-20260917T082424Z`发布，随后曾由`settlement-coherent-fix-20260920T122042Z`继承。两者都属于历史发布链，不代表现役镜像或当前法国鱼配置；当前运行身份、健康、渠道和账号开关只以上方 2026-10-01 生产节及新鲜只读回读为准。
+
+当时的配置独立回读确认法国鱼default=1／AI=0／once=0／无图片、5/5关键词逐字一致、数据库`quick_check=ok`且账号刷新状态`success`。候选镜像7项行为回归、配置事务6项合成SQLite回归、断网无生产挂载默认启动通过；双公网均ready1602，首页与入口JS哈希和运行容器一致。该段只保留历史证据，不可覆盖 2026-10-01 当前回读。
+
+完整证据从[固定回复发布记录](../outputs/france-unified-reply-20260916/verification-record.md)进入，Neat Freak结果见同目录`neat-closeout/closeout.md`。精确配置备份为容器持久卷内0600文件；回退入口`_rollback/france-unified-reply-20260917T082424Z/rollback.sh`保留现库并要求显式追加重载授权，本轮未回退。
+
+## 历史 AI 配置基准对齐（当前法国鱼已重新启用 AI，2026-09-16）
+
+本节记录 9 月 16 日的历史配置对齐：当时仅修改生产数据库，不部署源码、不重载应用、不改自动发货；同一主账号下 6 个 AI 店铺曾按法国基准账号统一平台／模型、议价参数、10 条启用全局训练规则、5 条关键词和 22 条已发布 FAQ。法国鱼后来在 9 月 17 日转为固定回复并关闭 AI，但 2026-10-01 新鲜生产回读已确认其 AI 再次开启；其他账号和商品知识档案仍须按实时状态独立核对，不能从本历史段落推断。
+
+当时同步后的只读回读确认数据库 `integrity_check=ok`、服务 ready 及迁移 `2026091602`；生产备份与失败事务回滚证据保留。该历史任务入口为[AI基准对齐 Neat Freak 记录](../outputs/ai-france-align-20260916/neat-closeout/closeout.md)，当前法国鱼状态只以前文强提醒发布与实时回读为准。
+
+## 历史前端基线：截图三图删除版（已由2026-09-20版本继承）
+
+用户最新要求删除「近7期营收趋势」「账号结算状态」「合作伙伴营收 Top 3」，其余不变。当前只保留原四指标；状态卡里的原「已填写N个账号 / 核对本期」移为指标下方靠右紧凑操作行，不恢复底部悬浮块。合作人在左、账号芯片在中、未收与收款在右的布局及原编辑/核对/确认/收款业务源和财务模型均未改。
+
+10:11:38 UTC（北京时间18:11:38）发布 `settlement-dashboard-20260916T100956Z`，入口 SHA-256 `8463e1719eb4f06c8af591be9bc317895da6bc3fc3d68dd9368b8b7e4dd2514c`，持久镜像 ID `sha256:923f9f26ffdcc8307a5da36c16f3e159c1cbfb09472ed5144850bbad4b5b33d9`。该前端随后被多层派生镜像原样继承；当前 App-A 运行身份以前文 2026-10-01 强提醒镜像为准，迁移仍为 1602。上一 093107Z 只是该历史发布的基线／回退点，不再作为当前三图展示要求。
+
+基于093107Z完整119份源，只改2份展示文件及2份回归测试，其余115份源一致；维护树33份其他任务差异未带入。97项组件回归、12项发布测试、类型和构建通过。Chromium/WebKit各38次真实后端请求在断网无生产挂载的合成账本通过，含870应收、600到账、余270和确认/收款响应丢失刷新重试。商品档案双向搬运及直接发布选项保留。未操作真实账单、收款、账号或AI设置。
+
+两公网各41个活跃资源哈希匹配，ready1602、匿名401；随后22项现场复核通过，666项扩展代码/静态清单、119份云端源、原资源与独立回退保留，八张结算表摘要不变。发布后短样本836行日志、40行心跳、错误0、Traceback0，只代表采样窗口。真实iPhone系统键盘仍待验，不把视口模拟当真机验证。
+
+当前完整来源从 `outputs/frontend-current-release.json` 路由；证据见[正式发布记录](../outputs/settlement-dashboard-trim-20260916/release-verification.md)与[Neat Freak收尾](../outputs/settlement-dashboard-trim-20260916/neat-closeout/closeout.md)。发布已完成，不重复approve/apply。失败测试与校验过程、完整源、包、旧资源和回退全部保留，未删除其他任务文件。
+
+## 月内固定分段业务与原发布来源
+
+月内1–7、8–14、15–21、22–28、29日至月底的结算已发布。日常填截至期末的当月擦亮累计→核对→确认，到账后“收到钱了”；首次缺基准显式补录，月初基准0，保留合作起点、历史账单、原分档与档案双向搬运。操作见[结算说明](settlement-center.md)，机制/API见[契约](settlement-api-contract.md)。
+
+发布单元 `settlement-monthly-20260916T031758Z`，迁移1601，03:27:38 UTC启动。2026-09-16 03:57 UTC新只读检查仍为同一实例、487文件一致、自动restart0，配置/备份/回退依赖正常；03:58 UTC两公网各40个资源摘要及匿名401再次通过。历史62项前端、12项发布门禁及双浏览器实际API结果仍绑定原发布清单，没有在收尾中冒充重新运行。
+
+该历史031758Z发布的114份前端源仍保留用于追溯；当前构建基线已由顶部账号卡片发布替代，统一读取 `outputs/frontend-current-release.json`。原业务与失败材料由[月内发布记录](../outputs/settlement-monthly-20260916/verification-record.md)与[该次收尾](../outputs/settlement-monthly-20260916/neat-closeout-20260916/closeout.md)管理。原部署收据不覆盖，读配置或账本的新变化时另记带时间的快照。
+
+回退目录 `_rollback/settlement-monthly-20260916T031758Z` 与全部旧回退链保留。回退不恢复旧库；有任何monthly entry时禁止回旧七天写入逻辑。原请求刷新恢复限同一标签页会话，不保证关闭标签页/换设备。真实iPhone系统键盘待验；本次专用项目记忆自动身份/索引/全库校验调用被工具拦截，未记通过。结算收尾不发布下面的并行AI/发货候选，不改真实账单、收款或账号配置。
+
+## 当前应用底层能力：自动发货与AI持久恢复已继承（2026-09-17）
+
+`delivery-ai-reliability-20260916T041339Z`的持久恢复和发货能力仍由当前镜像继承；其原镜像`sha256:ad750c63b8472063f873386a91ec717fd2033877cfb4a3cafeb1602b16b9e6cb`与04:16启动实例已被9月17日固定回复单文件派生镜像替代。当前运行身份、启动时间和固定回复配置以前页首节为准，迁移仍为1602；本次没有改可靠性11文件、八张结算表、发货逻辑、前端资源或其他服务。
+
+新入站与恢复任务同事务持久化；未提交任务在有效期和当前策略内可恢复，未知或部分发送不自动重发，跨1601回退保留旧会话发送标记。真实依赖129项、新旧库兼容、73张原表迁移保护及隔离PG/Redis/BullMQ链路通过；1次provider合成连通通过但非完整语义验收，调用预算30/30不可自动追加。
+
+当前入口为[补齐与上线验收](../outputs/delivery-ai-reliability-20260916/completion-20260916/verification-record.md)与[可靠性说明](delivery-ai-reliability.md)，收尾见同单元`neat-closeout/closeout.md`。04:29自然样本9笔succeeded/1笔superseded，无unknown；所取日志7692行、心跳630、错误/Traceback/恢复错误0。登录状态仍6成功/3需人工，不代验；真实延迟分位数和完整语义质量仍待观察。旧六文件候选不再现役，旧额度/资格修复仍未放行，不能由本次上线推导其已生效。
+
+## AI 回复复审候选与收尾
+
+额度提问和回复恢复已进入复审修复，旧 `ai-reply-repair-20260915T171621Z` 不作为可发布候选。当前候选由 `outputs/ai-reply-repair-20260915/candidate-current.json` 指定；实际验证与发布状态只读取[复审收尾记录](../outputs/ai-reply-repair-20260915/review-fixes-20260916/closeout.md)。实现与运维约定见[额度提问与回复恢复](ai-reply-repair.md)。
+
+新候选继承下方已发布的结算手机前端。不能覆盖回商品档案恢复时期的旧前端，也不能把历史259项测试或“第二轮模型结果待读”的旧交接文字当成当前验收。正式回放使用 `formal-report.json`，只有与当前镜像、源码和BUILD绑定的原始回执通过才可继续发布；未知调用只读取同一单元，不重复执行。
+
+## 历史前端：结算手机优化已上线（2026-09-15 23:53 UTC）
+
+用户明确授权发布和 Neat Freak 收尾。已发布 `settlement-mobile-20260915T235203Z`，入口 `index-DAT30v5h.js`，持久镜像 ID `sha256:522558352e8f85bebb2dc31b8a74f307838039dc7ea8c6bfe177116858f41012`。手机字段16px/44px、稳定输入焦点、同DOM纵向账号卡片与弹窗滚动优化已在线；桌面表格和商品档案双向搬运保留。当前源及摘要由 `outputs/frontend-current-release.json` 登记，验证见[发布入口](../outputs/settlement-mobile-20260915/verification-record.md)。
+
+运行容器仍来自 `settlement-release-20260915T081847Z`，启动时间保持08:30:39、restart0；manifest指向新的手机前端镜像，这是原子静态发布的预期状态。352个镜像文件、发布前310个保留文件（含79个后端文件）、14项即时连续性、21项运行/回退核验通过；两公网各40个活跃资源哈希一致、ready1501。23:53:27～23:56:09 UTC发布后日志1064行，150行心跳，错误/Traceback均0。真实iPhone系统键盘和缩放手感仍待真机确认。
+
+112份完整构建源已保存在本地成功发布单元与云端同名单元的 `frontend-source/`。回退目录 `_rollback/settlement-mobile-20260915T235203Z` 独立保存旧入口、代际清单、原manifest和冻结脚本，回退只切前端与镜像指针，保留现库和新旧资产。53项定向测试及双引擎证据与发布资源匹配；公网资源另经WebKit和隔离实际API复验通过。没有重启后台、修改真实账单/收款/账号配置或混入33份任务外维护源差异；Git未提交、未推送。收尾见[Neat Freak记录](../outputs/settlement-mobile-20260915/neat-closeout/closeout.md)。
+
+## 历史业务基线：快速结算工作台（2026-09-15 08:30 UTC）
+
+用户选定“A快速表格＋C合作人收款＋B最终核对”并要求修改后上线。本轮运行和manifest已切至 `xianyu-ai-manager:settlement-release-20260915T081847Z`，固定ID `sha256:8c4173f6bdfd45be3e79841eb2fec712d08dc5ee446fbcf4b1248ef29cae66b7`，启动时间 `2026-09-15T08:30:39.258877075Z`。只执行一次app-a加载、exit0，12项即时部署通过；08:52 UTC收尾时再次只读核对15项运行/回退检查通过，启动时间保持、healthy/ready、自动restart0，366个运行文件匹配。文档、项目记忆及任务缓存处置见[Neat Freak收尾记录](../outputs/settlement-workspace-20260915/neat-closeout-20260915/closeout.md)。
+
+默认展示各账号最近已结束账期，费用行内填写并即时试算；保存所选草稿后在最终金额核对单集中确认。合作人一次实际转款可按旧账优先分配至其全部已确认历史账单，允许手调，后端整笔原子提交并支持同请求重试。原逐账号分档、退款口径、历史冻结、单账收款及撤销保留，CSV金额现为元。操作步骤见[结算使用说明](settlement-center.md)。
+
+前端15项交互、后端8项合并收款专项及12项既有服务回归通过；基线40个入口/资源复现、正式TypeScript/build、云端实际17路由和新旧镜像兼容通过。实际浏览器连接断网候选的真实接口，验证550＋320＝870元，登记600后未收270元；提交成功后丢响应再重试仍只有2条收款，页面错误0，桌面/手机无整页溢出。本机iCloud的完整DB导入检查超时记录保留，最终DB/页面验收在隔离候选通过，未把超时写成成功。
+
+两个正式域名主页200、ready1501、17结算接口及匿名401通过，每域名39个本代资源均200且哈希一致。没有新迁移，保留1501和六张结算表；生产副本72张原表内容保持。备份69,890,048字节、0600、quick_check正常。原3套模板、9个账号配置仍在，没有代确认真实账单或登记收款。
+
+当前回退目录 `_rollback/settlement-release-20260915T081847Z` 和云端 `/home/ubuntu/settlement-release-20260915T081847Z` 均需保留，备份 `/app/backups/settlement-release-20260915T081847Z.sqlite3` 位于持久卷；回退仅切镜像，不还原旧库。完整证据见[工作台发布记录](../outputs/settlement-workspace-20260915/verification-record.md)。首版062208Z及其回退/失败/收尾证据仍在[首版记录](../outputs/settlement-release-20260915/verification-record.md)，不再代表当前页面和运行版本。
+
+维护源真实根已搬到iCloud文稿下“文稿 - 橙·轩Mac/咸鱼监控台”，项目AGENTS与私有记忆保存现行路径。保留混合工作树，未commit/push/reset或删除旧材料；不要从旧Documents路径不存在推断丢失源码。登录与聊天的真人平台验收继续按各自任务证据处理，不能由结算健康状态推导全部账号恢复。
+
+## 历史：七天结算中心发布前开发验证（2026-09-15）
+
+用户明确要求执行并保持UI一致性。新增侧栏「结算中心」，每个账号使用监控台同期净营收，扣无关商品收入和对方自付擦亮费后按可配置档位累进分成；各账号先算、再按合作人汇总。支持固定七天账期、规则模板和下期生效、固定/自动/人工排除、草稿审阅确认、冻结历史、作废重建、分次收款及幂等重试。已确认应收与未确认预计金额分开展示。
+
+维护源新增`services/settlement.py`、`settlement_api.py`及前端页面，原订单统计实现未改，既有路由保持；`schema_migrations.py`追加六张结算表的`2026091501`。结算19项、原后端28项及4 subtests、前端13项定向回归通过，类型检查、构建与实际浏览器合成数据操作通过。桌面1440/手机390无整页横向溢出，真实API账单保存、确认、120元部分收款与CSV导出已验证。
+
+该开发阶段仅完成维护源与隔离验证，当时未发布云端。随后于06:26 UTC按[首版发布记录](../outputs/settlement-release-20260915/verification-record.md)完成上线，并被本页上方08:30 UTC快速工作台版本继承；不能把开发整树或早期静态构建当作已审核发布物。详见[使用说明](settlement-center.md)、[API契约](settlement-api-contract.md)与[开发验证记录](../outputs/settlement-center-20260915/verification-record.md)。下面生产及固定回复任务记录原样保留。
+
+## 历史固定回复：小小杂货铺链接更新（2026-09-16）
+
+2026-09-16 09:39:35 UTC，`unified-reply-link-20260916T093931001069Z` 已实际完成小小杂货铺链接替换并独立回读：仅修改主固定回复1处及原文相同的10条关键词回复。分享块采用用户提供的新内容；前缀、后缀、固定回复开启、AI关闭、reply_once=0、无图片以及确认收货／交易成功、自身消息、回执和重复事件排除均保持。该次未重启或部署源码；当前两个固定回复账号的运行态以前页首节为准。
+
+09:46:26 UTC收尾只读复核13项通过，新文案摘要、六组受保护配置、两份运行源码、原容器及04:16:19启动时间保持；持久回退备份572字节、0600且身份与新旧内容一致。09:39:35～09:46:26自然日志7478行未截断，固定回复成功1次、未确认0次、错误和Traceback均0。事件未单独分类为待付款，不能把这一条成功回执扩展成待付款专项或长期稳定性验收。
+
+六项合成SQLite定向回归、编译和Ruff检查重新通过；只读收尾不重复apply，不修改买家消息或真实账单。公网首次两次探针超时，补查状态与最终治理结果从[本次收尾](../outputs/unified-reply-link-20260916/neat-closeout/closeout.md)读取，不以内部healthy代替公网可用性。完整原始执行与回退入口见[链接修改记录](../outputs/unified-reply-link-20260916/verification-record.md)。
+
+9月15日恢复开关及当日收尾仅作历史，保留[原恢复记录](../outputs/unified-reply-restore-20260915/verification-record.md)与[原收尾记录](../outputs/unified-reply-restore-20260915/neat-closeout-20260915/closeout.md)。旧`ops/restore_unified_reply_settings.py`锁定旧文案和旧运行源码，不能直接用于当前链接；不删除它或放宽其历史校验。指定店铺例外仍优先于历史全账号AI on，当前操作约束见[运维手册](operator-runbook.md)。
+
+## 历史运行：聊天稳定性激活与法国账号灰度（2026-09-15 03:52 UTC）
+
+用户在候选交付后回复OK，批准追加一次应用重载。本轮只执行一次app-a重建，运行及manifest为
+`xianyu-ai-manager:chat-stability-20260915T030940Z`，固定ID `sha256:a15474723824096741ee8d14458afed13d45b8ac699d57d6f9019253fa17c797`。
+启动时间 `2026-09-15T03:50:15.543585579Z`，healthy、自动restart0、11项后验通过；QR、静态、扩展
+保留，迁移1403、账号策略、原AI配置、代理和其他服务一致。
+
+当时备注含“法国”的账号已单独热启用chat_stability_rollout，实际匹配1/10；其余账号不扩围。该账号已于2026-09-17按用户决定关闭AI并转固定回复，因此本段只作历史，不可据此重新开启AI。首次
+观察灰度账号新增1行received入站及1行succeeded回复记录。03:52双公网ready、三类静态资源哈希一致，
+8账号连接及初始化完成，状态8 success／2 manual_reauth_required。启动期4行连接相关ERROR、0 Traceback；
+中间临时failed态在最新回读已消失，未因此再次重载。
+
+权威入口：[聊天稳定性生产激活](../outputs/chat-stability-activation-20260915/verification-record.md)。持久
+回退目录 `_rollback/chat-stability-activate-20260915T034835Z`，disable-canary.sh只撤回独立开关，镜像回退
+另需明确重载授权；数据库备份 `/app/backups/chat-stability-activate-20260915T034835Z.sqlite3` 完整性正常。
+未执行生产回退、旧库恢复或主动测试消息。自然Token更新、真人验证恢复与风控／延迟改善仍待自然样本。
+当时并行指定店铺固定回复恢复仍是独立任务；目前两个固定回复账号的现状以前页首节和运维手册为准，旧候选“未上线”状态是历史。
+
+## 历史：指定店铺统一回复工具已备好、当时尚未执行（2026-09-15）
+
+用户最新要求恢复既定固定回复店铺：买家消息及待付款等订单事件发送原商品链接全文，确认收货／交易成功仍排除，其他账号保持现状。本次单店铺要求优先于9月14日的全账号AI on配置。03:39 UTC线上实读该店铺default_replies.enabled=0、ai_enabled=1，原文案哈希和事件入口仍在；对应停发原因是固定直答开关关闭。不要据此关闭其他账号AI或重跑全账号切换。
+
+恢复工具已保存为`ops/restore_unified_reply_settings.py`：只在单个事务中恢复目标enabled=1、ai_enabled=0，保存两个旧值、核对其他设置未变并提供定点回退；生产源码哈希漂移即停止，既有去重记录全部保留，无应用重载。临时SQLite验证7项通过（含原样回退和失败整事务撤销）、AST与Ruff通过。后续只读SSH调用被工具安全检查拦截，本轮没有生产写入、回退或真实消息发送；该工具尚未执行云端模式。必须以实际执行和回读结果确认恢复，不能把脚本准备完成写成已恢复。
+
+## QR工具入口与专用校验（2026-09-15）
+
+回退入口源码核验已补齐：`rollback.sh`实际指向`activate-reviewed.py`，其哈希与维护版完全一致；保留的旧`activate.py`与PREPARED执行版一致。原收尾探针固定比较旧文件，造成单项误报；原始FAIL/LIMITED收据保留。后续使用只读工具`ops/verify_qr_rollback_entry.py`，不执行回退入口。5项回归、Ruff和独立只读审查通过，云端只读结果为PASS，见[工具访问排障记录](../outputs/tool-access-diagnosis-20260915/README.md)与同目录`rollback-entry.json`。
+
+用户补充目录授权后，04:26 UTC已从`/mirasim/skills/neat-freak/SKILL.md`完整读取4.0.0正文，原生真身为`/Users/mac/.mirasim/skills/neat-freak`；后续正文和专用工具均直接使用该目录，项目AGENTS已固定入口。旧`/codex/skills/neat-freak`跨根链接仍报越界，不再沿用。已运行专用身份、索引和记忆校验，并修正本项目一处相对时间表述；其他项目16条失效来源保持范围外。结果见[授权后专用校验](../outputs/tool-access-diagnosis-20260915/neat-validation-20260915/closeout.md)。平台安全状态拒绝的内部原因仍未知，追加线上只读请求两次被拦截且未执行；此次续接无重载、部署、回退或账号修改，不覆盖上方独立任务的生产状态。
+
+## QR发布收尾核验（2026-09-15 03:41 UTC）
+
+生产仍为下方已激活的QR full镜像，容器和02:29:38 UTC启动时间保持；281个运行文件哈希、10账号相关配置、挂载与迁移1403一致，双公网ready及入口/账号页资源匹配，最近10分钟错误/Traceback均0。当前会话聚合8 success/2 manual_reauth_required，仅为带时间状态，真人扫码仍单独待验收。本轮无应用重载、部署、回退或账号修改。
+
+QR三目录253文件共6,510,682字节未发现可确认删除的缓存，发布/失败/回退证据全部保留，删除0项。项目记忆与文档原件已归档并更新，保留下面并行聊天稳定性候选的未上线状态。当前Neat Freak入口因符号链接越出授权目录不可读，本次按可访问规则限定收尾，未运行该技能专用校验。回退wrapper授权保护、备份完整性和镜像存在性通过；其实际入口源码与维护版的一致性补充读取被工具拦截，保留核验缺口，勿据保存的旧执行原件哈希不同误判生产异常。详见[QR发布收尾记录](../outputs/qr-login-closeout-20260915/closeout.md)。
+
+## 待激活：聊天稳定性候选已完成验证（2026-09-15 03:12 UTC）
+
+用户批准执行聊天稳定性计划。核心后端已实现账号发送队列、真实事件去重与持久发送保护、统一平台
+ACK、同设备／代理的登录交接、旧结果版本保护、探测合并和续期任务／Cookie 原子提交。独立名单开关
+默认关闭，现有 AI 设置不变。维护源 145 passed／28 subtests；最终生产基底镜像 86 项隔离回归、默认
+ENTRYPOINT 实际启动、旧镜像读写合成库均通过，无新增迁移。
+
+候选 `xianyu-ai-manager:chat-stability-20260915T030940Z`，ID `sha256:a15474723824096741ee8d14458afed13d45b8ac699d57d6f9019253fa17c797`。
+03:12 UTC 生产仍为下方已激活的 QR full 镜像，启动时间仍 02:29:38 UTC，healthy／restart0，九项源码／
+静态基线哈希与双公网 ready 通过。本轮没有生产重载、灰度配置写入或买家消息发送；唯一 QR 重载许可
+已在另一个任务使用，不能继续把它用于本候选激活。
+
+权威入口：[聊天稳定性交付记录](../outputs/chat-stability-20260915/verification-record.md)；配置与边界见
+[聊天稳定性说明](chat-stability.md)。只有 `030940Z` 候选通过；`025409Z` 超时和 `030157Z` 缺生产依赖
+的失败记录保留，勿直接使用。后续先取得追加应用重载许可并现场核对基底，再执行单账号灰度；真实
+风控改善、消息接受率与人工验证恢复仍待验收。不能把候选验证通过记成已上线。
+
+## 当前运行：QR后端已通过一次应用重载激活（2026-09-15 02:29 UTC）
+
+用户明确允许“只重载一次闲鱼应用”。已执行且仅执行一次app-a重建，运行镜像和manifest均为`xianyu-ai-manager:qr-login-atomic-20260915T015834Z-full`，QR运行哈希`8a520d104c298196c99bad337afc61194403eb9ab5bd312a1148f4172aa430e5`。两项核心修复已生效，前端保持原子发布后的版本。云服务器及其他服务未重启；环境/网络/端口/挂载、10账号相关配置和迁移1403保持。新进程02:29:38 UTC启动，healthy/ready，额外自动重启0。
+
+02:30 UTC两个公网ready及页面资源哈希通过，7个不同账号有WebSocket重连成功，28次正常心跳响应，窗口737行日志错误/Traceback均0。原3个manual_reauth_required记录保留真实状态。备份位于持久卷`/app/backups/qr-login-activate-20260915T022641Z.sqlite3`，回退目录`_rollback/qr-login-activate-20260915T022641Z`；任何再次重载须另行明确授权，本轮没有执行现网回退。详见[QR后端激活记录](../outputs/qr-login-activation-20260915/verification-record.md)。下一步是账号持有人刷新网页后生成新二维码并实扫验收，不能继续写“后端等待授权/未激活”。
+
+## 历史：QR前端原子发布，后端当时尚未激活（2026-09-15 02:05 UTC）
+
+已按“不重启服务器、不影响生产状态”的要求保持现有进程，只原子发布网页QR的`interrupted`提示。运行容器仍为`browser-pairing-resume-20260915T001515Z`并叠加新静态资源；部署manifest指向持久UI-only镜像`qr-login-atomic-20260915T015834Z-ui`，供未来重建使用。当前首页入口`index-lbeUypqZ.js`，账号页`AccountList-Byjeqh0f.js`。双公网ready及三类资源哈希通过，PID/启动时间/restart0/环境/数据卷/10账号配置/迁移1403保持，全部旧资产保留。
+
+CookieConflict和提前success两处后端修复已经构建为`qr-login-atomic-20260915T015834Z-full`，无网络且无生产卷的临时容器42项测试通过，但**未在生产进程生效**。现有单worker无Python热加载入口；立即生效仍需一次应用重载及账号连接重连，云服务器无需重启。当前3个manual_reauth_required记录未被篡改成成功。不要只凭候选文件存在就宣称扫码核心修复已上线。
+
+成功发布单元`qr-login-atomic-20260915T020435Z`；回退为云release下`_rollback/qr-login-atomic-20260915T020435Z/rollback.sh`，只回静态与manifest，不动数据库或重启。首次挂载列表顺序误报触发的回退已验证成功，证据保留。见[QR原子发布记录](../outputs/qr-login-atomic-20260915/verification-record.md)及`FRONTEND_DEPLOY.json`/`POSTCHECK.json`/`public-verification.json`。本轮未commit/push，未启动真实扫码验收；后端激活仍是下一步。
+
+## 当前运行：扩展 1.2.4 人工验证同配对续跑（2026-09-15）
+
+云生产 APP_A 当前镜像为 `xianyu-ai-manager:browser-pairing-resume-20260915T001515Z`，迁移仍为 `2026091403`。收尾复核容器 `running/healthy`、重启 0、`OOMKilled=false`，数据库与 CookieManager readiness 正常，两个公网域名均返回 HTTP 200 `ready`。生产 `reply_server.py`、`browser_extension_pairing.py` 与两份扩展 ZIP 哈希均匹配发布候选；扩展版本为 `1.2.4`。
+
+手动扩展导入遇到闲鱼消息页 `human_verification_required` 时，配对现保持在非终态 `verification_required`，不再直接烧毁。扩展把配对束只放在 `chrome.storage.session`，自动打开或聚焦 `https://www.goofish.com/im`，并在标签页、Cookie 或一分钟兜底事件后使用同一配对重试。身份不匹配、无效 Cookie、非法访问和过期仍失败关闭。前端继续轮询同一配对并显示黄色人工验证提示；滑块期间不要重新创建配对。
+
+门禁：后端定向两套各 `16 passed + 2 subtests`，扩展 `16 passed`，账号页 `55 passed`，TypeScript/Python 编译、Ruff、静态两代保留及隔离断网启动均通过。回退目录为 `/opt/app-suite-cloud/releases/cutover-20260827/_rollback/browser-pairing-resume-20260915T001515Z`，只切旧镜像，不用旧库覆盖新业务数据。发布证据见[人工验证续跑发布记录](../outputs/browser-pairing-resume-20260915/releases/browser-pairing-resume-20260915T001515Z/verification-record.md)，正式收尾见[Neat Freak release closeout](../outputs/browser-pairing-resume-20260915/neat-closeout-20260915/closeout.md)。仍待账号持有人用实际 `1.2.4` 完成一次消息页滑块，确认同一配对自动转成功并恢复监听；发布健康不替代该真人平台验收。
+
+## 历史收尾：全部10账号 on，临时产物已清理（2026-09-14 14:40～14:45 UTC）
+
+14:38 UTC只读核验10/10账号quality_mode为on、两组显式名单全覆盖，固定事件直答截断项为0；同一`ai-quality-20260914T121845Z`、9份任务源码匹配发布清单、迁移1403、完整性ok、running/healthy/restart0。最近10分钟626行心跳、错误/Traceback均0；14:40 UTC双公网复查200 ready。首次HTTPError记录保留，未确定原因，未据此重启生产。
+
+14:45 UTC完成88项字节码缓存清理，并将7份过期组装目录的4046个非缓存文件完整压缩归档、逐文件核验后移除原目录。最终冻结/已发布候选、旧失败源码、HTML、账号/业务数据及云端有效回退依赖全部保留。历史组装脚本引用的旧目录需从归档恢复再使用，详见[全账号启用后收尾与恢复说明](../outputs/ai-conversation-quality-20260914/all-accounts-on/neat-closeout-20260914/closeout.md)。项目记忆按本次明确授权同步；Neat Freak入口访问受限，官方技能校验未运行，完整业务质量仍未整体结项。
+
+## 当前运行：全部10账号新版回复链 on（2026-09-14 13:44 UTC核验）
+
+用户最新明确要求全账号on。本轮13:43:25 UTC已将现有10账号全部纳入质量与订单闭环显式名单，质量模式及订单闭环为on，实际quality_mode回读10/10。镜像仍为`ai-quality-20260914T121845Z`，9份后端哈希、账号AI配置和平台模型配置不变，迁移1403、完整性ok、容器healthy/restart0。1项旧固定账号事件直答的enabled关闭，原文案/图片/once保留，以解除AI前的固定回复截断；其他默认回复未变。
+
+独立检查双公网200 ready/1403；重建后检查窗口1173行日志、88行心跳、错误0、Traceback0。监听启用配置10份不等于已对10个账号完成真实平台会话验收。新账号不自动入名单，人工暂停及登录/商品归属检查继续有效。首次预检因磁盘单账号on而进程shadow在写前停止，核明后随本次全账号指令应用。
+
+本次配置回退为`/opt/app-suite-cloud/releases/cutover-20260827/_rollback/all-quality-on-20260914T134304Z/restore.sh`，恢复之前实际运行模式/名单和固定直答开关，同镜像保留当前数据库。详情见[全账号启用记录](../outputs/ai-conversation-quality-20260914/all-accounts-on/verification-record.md)。用户先前单账号自行执行安排已由本轮授权替代，不再待其运行旧脚本。完整语义/成本/延迟、真实纠错、图片/CDN及历史影响审计仍未整体结项。
+
+## 历史收尾快照（2026-09-14 13:06 UTC核验）
+
+线上仍为`xianyu-ai-manager:ai-quality-20260914T121845Z`、迁移`2026091403`，running/healthy、重启0、SQLite完整性ok；13:03 UTC双公网均200 ready，9份任务后端源码与已发布清单一致。新质量名单唯一命中已开启AI的既定目标账号，实际仍为`shadow`，其他账号新质量模式off。10份账号AI配置均开启。
+
+用户已明确授权该单账号切到on，随后接手自行执行；`enable-france-quality-on.sh`已作为会话附件交付并通过Bash及两层Python语法检查。13:06 UTC未见on模式或成功收据，本轮没有再次切换、重启或部署。后续先读实际运行模式及`_rollback/france-quality-on-<timestamp>/result.json`，不把授权、交付或脚本SUCCESS文案当成已执行。
+
+当前最近10分钟日志有1条Token刷新失败（`token_refresh_loop`）、0个Traceback；根因与影响未在本轮确认，不能沿用部署初期的错误0。本地672个冻结候选文件保持一致；维护源`reply_server.py`后续浏览器导入改动保留，不混入已部署版本。工作树和历史证据均保留，未commit/push或清理。
+
+详见[部署与交付收尾](../outputs/ai-conversation-quality-20260914/neat-closeout-20260914/closeout.md)。Neat Freak技能入口越出授权目录，未完成该技能官方校验；本轮按可访问规则同步证据、文档与私有记忆。任务0～7的完整语义质量、真实纠错、图片/CDN和历史影响审计仍开放。
+
+## 部署时快照：AI会话质量代码已发布（2026-09-14 12:26 UTC核验）
+
+用户要求“你先部署上线吧”后，12:20 UTC已切到`xianyu-ai-manager:ai-quality-20260914T121845Z`，生产迁移`2026091403`，容器running/healthy、重启计数0、SQLite完整性ok。新质量链为原定单账号`shadow`，不是直接接管买家回复；其他账号新质量模式off，10份既有账号AI开关与部署前一致。后台回复纠错代码和接口已发布，知识候选仍需审核。
+
+最终候选672文件无漂移；无网络无生产卷的实际启动、11接口及旧镜像读取/写入升级库通过。生产副本迁移1401～1403后59张原表内容不变、外键违规0。双公网入口JS/CSS/Keywords分包均200且哈希匹配，反馈接口未认证401。12:20:09～12:26:40日志窗口454行心跳、ERROR/CRITICAL=0、Traceback=0。Cloudflare统计脚本导致首页原始字节不同，去除唯一该脚本并规范标签间空白后HTML匹配；应用代码资产仍逐字节检查。
+
+回退镜像`card-receipt-exclude-20260913`；持久回退目录`/opt/app-suite-cloud/releases/cutover-20260827/_rollback/ai-quality-20260914T121845Z/`保存原配置、数据库备份与`rollback.sh`，回退只切镜像/本次开关，不覆盖现库。证据见[部署核验记录](../outputs/ai-conversation-quality-20260914/release-review/ai-quality-20260914T121845Z/verification-record.md)。完整语义质量、真实买家生效、3类真实纠错、完整图片/CDN及历史空名单审计仍开放；任务0～7未整体结项。
+
+## 历史会话质量续接检查点（2026-09-14 10:31 UTC，发布前）
+
+生产最后核实为`card-receipt-exclude-20260913`、迁移`2026091302`、running/healthy/restarts0、SQLite integrity ok，09:00 UTC配置10份且10份AI开启；旧订单/额度名单各同一目标，新quality名单空且off。09:58 UTC再核四个源码哈希仍与捕获生产基线一致。Mac双公网在09:00 UTC为200 ready。证据在`outputs/ai-conversation-quality-20260914/baseline-verified-20260914.json`及`release-review/release-readiness-20260914.json`，不能用下方旧镜像覆盖该基底。
+
+维护源已有会话事件、代次、结构化多事实、实际发送前问、统一候选回复与普通回复纠错。续接重点回归164 passed/51 subtests，记录`continuation-final-targeted.xml`；本地40段81轮真实临时DB正式入口严格回放，结构/运行/断言均零错误，记录`integration-strict-40-continued.json`。该40段provider是stub，质量分保持not_evaluated；此前94差异仍PASS的判定已撤回。真实provider分支的5轮`round4-mainline`已承接余额0，真实40段最终语义复核与视觉另看末次报告。
+
+迁移候选现到`2026091403`：1401会话、1402反馈、1403补早期开发库已记1402之后新增的pending-generation与冲突确认列。生产未升级。反馈候选保留脱敏前文、适用/排除条件，潜在重复/冲突显式人工确认并绑定草稿与实时集合hash；AI回答不自行发布。前端截至27项+tsc通过后另分支仍补阶段选择，最终资产必须重新冻结并带末次测试。
+
+发布/全镜像回退、真实买家灰度、至少3类真实纠错后新问法验证、空白名单窗口影响审计仍须独立证据。原包40段123事件未正常下载到Mac，不能把本地40/81当原包；控制事件及8类视觉覆盖未整体验收。任务0～7未整体结项。同步边界见`continuation-owner-note.md`，评测方法见[会话质量评测](ai-quality-evaluation.md)。
+
+## 历史生产快照（2026-09-13 17:32 核验，已被上方取代）
+
+- 当前镜像 `xianyu-ai-manager:force-unified-reply-20260913-171706`，迁移 `2026091302`；容器 running/healthy，重启计数 0，SQLite integrity ok，双公网健康。
+- 11 份 AI 配置中 10 份开启。订单闭环与额度记忆两个白名单各含同一指定账号；该账号 AI 开启，另有 9 个非灰度账号 AI 开启。关闭新功能不等于关闭 AI 自动回复；当前也不是所有 11 个账号都开启 AI。
+- 所有账号共用新镜像；固定关键词和诊断提示存在未受灰度开关限制的变化，因此不宣称非灰度账号完全保持旧行为。
+- 后续热修只观察到关键词入口增加 `force_default` 判断：默认回复开启且 AI 关闭时跳过内置固定指导。本地维护源尚缺这处热修，发布前必须保留生产差异。其他三个任务文件与本地哈希相同。
+- 首次发布曾出现空白白名单，随后纠正；是否影响期间真实买家消息尚待审计。部署脚本的迁移演练缺少 stdin 传递，日志未出现实际演练 PASS，原“迁移演练通过”结论撤回。
+- 当前仅完成部署和基础运行核验；40 组多轮质量评分、截图事实闭环、重复追问率与 P95 验收仍 pending。
+
+证据：[本次收尾记录](../outputs/neat-ai-release-20260913/closeout.md)。上层热修回退点为 `ai-reply-state-france-20260913-1630`；再退至 9 列旧版存在 SQL 兼容风险，旧 `--check` 不代表业务回滚通过。保留全部镜像和数据，本次未执行回滚。
+
+## 2026-09-13 AI 会话状态系统发布历史
+
+从 `shop-handoff-static-20260913-ui6` 派生 `ai-reply-state-france-20260913-1630`，复制四个任务 Python 文件，静态资源未复制。会话表新增意图、诊断阶段、事实与有效期字段；实现范围和未完成项见架构文档。原始发布日志保留在 `outputs/ai-reply-state-france-20260913T1630/`，以其中更正说明为准。
+
+## 2026-09-10 全账号规则统一与回复出口拦截发布
+
+该次发布基线镜像为 `xianyu-ai-manager:reply-guard-rule-sync-20260910T114953-0800`，迁移号为 `2026090201`。生产 10 个账号已统一为同一套 10 条启用全局规则，共 100 条；多余 6 条全局规则停用保留，商品级规则不变。客户可见文本在 `XianyuLive.send_msg` 最终出口统一检测指定词族及大小写、空格、标点分隔变体，命中时只发送固定兜底文案：`您好，请直接说下需求，我来帮您处理。`；覆盖生成回复、FAQ、关键词、固定系统回复、转人工和重答。
+
+验收：规则事务排练与回滚 `PASS`；10×10、规则集合一致、商品级规则保留、SQLite `integrity_check=ok`；定向回归 `31 passed / 4 subtests`；容器 `running/healthy`，双公网 readiness=`ready`，发布后窗口 `traceback=0`、`error=0`、`heartbeat=100`、`token_fail=0`、重启 `0`。完整证据：`outputs/reply-guard-rule-sync-20260910T114811+0800/evidence/verification-record.md`；组合回滚：`outputs/reply-guard-rule-sync-20260910T114811+0800/rollback/rollback-all.sh`。
+
+## 2026-09-01 AI 图片 CDN 兼容修复发布
+
+该次发布运行镜像为 `xianyu-ai-manager:ai-image-cdn-fix-20260901-1652`，基于并保留回退镜像 `xianyu-ai-manager:probe-backoff-20260831-1216`。`_prepare_image_parts` 移除应用层图片像素宽高上限；仍保留 4 MiB 响应体、HTTPS/CDN 白名单、Pillow 解码、JPEG/PNG/GIF/WebP 格式与最多 4 张图片门禁，并按解码后的实际格式确定 MIME，以兼容 CDN 返回 `application/octet-stream` 的有效图片。部署前数据库备份完整性为 `ok`。
+
+发布后容器 `running/healthy`、迁移 `2026082901`、数据库完整性和容器源码哈希均通过；双公网 `/health/ready` 均为 `ready`，最近 5 分钟 `ERROR/CRITICAL=0`、`Traceback=0`、listener 心跳行 `336`。完整证据：`outputs/ai-image-cdn-fix-20260901T162530+0800/evidence/verification-record.md` 与 `evidence/post-deploy-verification.txt`。生产回退 wrapper：`outputs/ai-image-cdn-fix-20260901T162530+0800/rollback/production-rollback.sh --check` 已通过，显式 `--execute` 回到 `probe-backoff-20260831-1216`。真实买家图片 URL/envelope 尚未到位，provider 真实单图成功仍待真人消息观察。
+
 ## 2026-08-29 AI 回复图片降级发布（15:30）
 
 云生产 APP_A 切到 `xianyu-ai-manager:ai-image-fallback-20260829-152854`（基底 `pingroup-fix-20260829-144558`，仅 COPY `ai_reply_engine.py`，本地=staging=容器 sha256 三方一致）。修复：买家图片消息在 `_prepare_image_parts` 六种安全校验（provider 兼容/CDN 白名单/响应类型/解码/像素/格式）任一失败时，不再放弃整条回复——两处调用点（订单感知主路径+legacy）捕获 ValueError 降级为无图：纯图片消息回固定引导「图片我这边看不了，麻烦文字描述下问题」并落 draft，混合消息走无图正常生成；warning 记录具体失败原因（固定文案）。校验零放宽，失败图片绝不进模型。门禁：全量 `pytest tests/` 1103 passed + 205 subtests（基线 1101+2）、2 条新测试反向验证、Ruff/py_compile 过。发布后：`DEPLOY_APP_A=PASS`、容器 healthy、拼团修复标记仍在（派生链未丢）、部署后 4 分钟日志无 traceback、心跳/API/邀请桥轮询正常。观察项：ValueError 归零（历史 ~20 次/天）+ 新 warning 的 reason 分布首次揭示实际失败原因。回滚 `outputs/ai-image-fallback-20260829T152854+0800/rollback/rollback.sh`。

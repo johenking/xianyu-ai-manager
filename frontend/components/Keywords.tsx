@@ -6,8 +6,11 @@ import { Plus, Trash2, MessageSquare, X, Save, Loader2, Key, Truck, Power, Power
 import { InlineNotice, ToggleControl } from './ui/StatusControls';
 import { confirmDialog } from './ui/ConfirmDialog';
 import { PANEL_CLASS } from './ui/dashboardParts';
+import AIReplyProcessing from './AIReplyProcessing';
+import FaqReview from './FaqReview';
+import ReplyFeedbackReview from './ReplyFeedbackReview';
 
-type TabType = 'reply' | 'delivery' | 'default';
+type TabType = 'reply' | 'delivery' | 'default' | 'faq' | 'feedback' | 'processing';
 
 /** 各读取路径的错误信息按资源分开保存，避免互相覆盖 */
 type LoadErrorKey = 'accounts' | 'keywords' | 'shipping' | 'cards' | 'defaults';
@@ -113,6 +116,7 @@ const Keywords: React.FC = () => {
   const [accounts, setAccounts] = useState<AccountDetail[]>([]);
   const [selectedAccount, setSelectedAccount] = useState<string>('');
   const [activeTab, setActiveTab] = useState<TabType>('reply');
+  const [processingRefreshToken, setProcessingRefreshToken] = useState(0);
 
   // 关键词回复相关状态
   const [keywords, setKeywords] = useState<Keyword[]>([]);
@@ -146,6 +150,12 @@ const Keywords: React.FC = () => {
     reply_once: false,
     reply_image_url: ''
   });
+
+  // AI 问答直答（FAQ）标签：列表由 FaqReview 自己加载，这里只记条数与刷新令牌
+  const [faqCount, setFaqCount] = useState(0);
+  const [faqRefreshToken, setFaqRefreshToken] = useState(0);
+  const [feedbackCount, setFeedbackCount] = useState(0);
+  const [feedbackRefreshToken, setFeedbackRefreshToken] = useState(0);
 
   const [loading, setLoading] = useState(false);
   const [pageNotice, setPageNotice] = useState<{ tone: 'success' | 'error' | 'info'; text: string } | null>(null);
@@ -478,8 +488,9 @@ const Keywords: React.FC = () => {
     }
   };
 
-  const tabs: Array<{ key: TabType; label: string; icon: React.ReactNode; count: number }> = [
+  const tabs: Array<{ key: TabType; label: string; icon: React.ReactNode; count?: number }> = [
     { key: 'reply', label: '关键词回复', icon: <MessageSquare className="h-4 w-4" />, count: keywords.length },
+    { key: 'processing', label: '回复处理', icon: <MessageSquare className="h-4 w-4" /> },
     { key: 'delivery', label: '关键词发货', icon: <Truck className="h-4 w-4" />, count: shippingRules.length },
     {
       key: 'default',
@@ -487,6 +498,8 @@ const Keywords: React.FC = () => {
       icon: <Bot className="h-4 w-4" />,
       count: Object.values(defaultReplies).filter((reply: DefaultReply) => reply.enabled).length,
     },
+    { key: 'faq', label: 'AI 问答直答', icon: <Sparkles className="h-4 w-4" />, count: faqCount },
+    { key: 'feedback', label: '回复纠错', icon: <AlertCircle className="h-4 w-4" />, count: feedbackCount },
   ];
 
   return (
@@ -515,7 +528,7 @@ const Keywords: React.FC = () => {
               >
                 {tab.icon}
                 {tab.label}
-                {activeTab === tab.key && (
+                {activeTab === tab.key && tab.count !== undefined && (
                   <span className="rounded-md bg-gray-100 px-1.5 py-0.5 text-[11px] font-bold text-gray-500">{tab.count}</span>
                 )}
               </button>
@@ -542,8 +555,11 @@ const Keywords: React.FC = () => {
             <div className="flex items-center gap-2">
               <button
                 onClick={() => {
-                  if (activeTab === 'reply') loadKeywords();
+                  if (activeTab === 'processing') setProcessingRefreshToken((value) => value + 1);
+                  else if (activeTab === 'reply') loadKeywords();
                   else if (activeTab === 'delivery') loadShippingRules();
+                  else if (activeTab === 'faq') setFaqRefreshToken((value) => value + 1);
+                  else if (activeTab === 'feedback') setFeedbackRefreshToken((value) => value + 1);
                   else loadDefaultReplies();
                 }}
                 className="inline-flex min-h-11 flex-1 items-center justify-center gap-2 rounded-xl border border-gray-200 bg-white px-4 text-sm font-bold text-gray-700 transition-colors hover:bg-gray-50 sm:flex-none"
@@ -551,6 +567,7 @@ const Keywords: React.FC = () => {
                 <RefreshCw className="h-4 w-4" />
                 刷新
               </button>
+              {activeTab !== 'faq' && activeTab !== 'feedback' && activeTab !== 'processing' && (
               <button
                 onClick={handleAdd}
                 disabled={!selectedAccount}
@@ -559,6 +576,7 @@ const Keywords: React.FC = () => {
                 <Plus className="h-4 w-4" />
                 {activeTab === 'reply' ? '添加关键词' : activeTab === 'delivery' ? '添加发货规则' : '编辑默认回复'}
               </button>
+              )}
             </div>
           </div>
         </div>
@@ -574,6 +592,13 @@ const Keywords: React.FC = () => {
               description="选择一个账号以管理其关键词规则"
             />
           )
+        ) : activeTab === 'faq' ? (
+          // AI 问答直答审核（问法 × 订单阶段 → 答案）
+          <FaqReview cookieId={selectedAccount} refreshToken={faqRefreshToken} onCountChange={setFaqCount} />
+        ) : activeTab === 'feedback' ? (
+          <ReplyFeedbackReview cookieId={selectedAccount} refreshToken={feedbackRefreshToken} onCountChange={setFeedbackCount} />
+        ) : activeTab === 'processing' ? (
+          <AIReplyProcessing cookieId={selectedAccount} refreshToken={processingRefreshToken} />
         ) : activeTab === 'reply' ? (
           // 关键词回复列表
           loading ? (

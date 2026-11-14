@@ -297,6 +297,10 @@ class L3MemoryService:
             browser_user_agent=user_agent,
             missing_code="login_state_unknown",
             missing_message="免密续签未拿到完整会话 Cookie",
+            # 走到这里说明服务端真的轮换了会话（未换新已在上面拦掉）：档案里的
+            # 免密信任刚刚被实际使用过，这本身就是记忆可用的最强证据，不需要
+            # 再补一次建档验证——续签流程也从不做那一步。
+            unverified_ready=True,
         )
 
     def import_from_cdp(
@@ -363,7 +367,9 @@ class L3MemoryService:
                 settle_seconds=0,
                 verify_quick_entry=False,
             )
-            if seeded.succeeded:
+            if seeded.status == "success":
+                # 建档成功即返回，has_l3_memory 由建档结论决定：CDP 路径关掉了
+                # 就地验证，所以它恒为 False——档案是真的，记忆没被证实过。
                 return seeded
             logger.warning(
                 "CDP 会话有效，但写入浏览器记忆失败: {}",
@@ -597,6 +603,7 @@ class L3MemoryService:
         missing_code: str,
         missing_message: str,
         quick_entry_verified: Optional[bool] = None,
+        unverified_ready: bool = False,
     ) -> L3MemoryResult:
         cookies = dict(collected or {})
         cookie_unb = str(cookies.get("unb") or "").strip()
@@ -610,18 +617,21 @@ class L3MemoryService:
         if missing:
             logger.warning("L3 会话缺少关键 Cookie: {}", ",".join(missing))
             return self._failed(missing_code, missing_message, manual=True)
-        if quick_entry_verified is False:
-            # 会话本身有效（登录没问题），但实测无「快速进入」：如实报告
-            # 记忆未建立，绝不写 .l3_ready、不虚标 has_l3_memory。
+        if quick_entry_verified is not True and not unverified_ready:
+            # 会话本身有效（登录没问题），但「快速进入」没被实测点到——无论是
+            # 明确失败（False）还是根本没验证/验证跑不起来（None），一律如实
+            # 报告记忆未建立：绝不写 .l3_ready、不虚标 has_l3_memory。
+            # 曾经 None 走乐观放行，结果全系统的青色按钮都是没人验证过的空头
+            # 支票，账号真过期时才发现免不了密（2026-08-30 线上定案）。
             return L3MemoryResult(
                 status="success",
                 cookies=cookies,
                 unb=expected_unb,
                 browser_user_agent=browser_user_agent,
                 has_l3_memory=False,
-                quick_entry_verified=False,
+                quick_entry_verified=quick_entry_verified,
                 error_code="quick_entry_unverified",
-                message="浏览器档案已写入，但免密快速进入未生效，按无记忆处理",
+                message="浏览器档案已写入，但免密快速进入未经实测，按无记忆处理",
             )
         self.mark_profile_ready(expected_unb)
         return L3MemoryResult(

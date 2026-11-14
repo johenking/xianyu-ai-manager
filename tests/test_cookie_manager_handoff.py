@@ -319,40 +319,49 @@ class CookieManagerHandoffTests(unittest.IsolatedAsyncioTestCase):
             replacement_started.set()
             await asyncio.Event().wait()
 
-        old_task = loop.create_task(stubborn_old_listener())
-        manager.tasks[account_id] = old_task
-        manager._run_xianyu = replacement_listener
-        await asyncio.sleep(0)
-
-        replacement_call = loop.create_task(
-            manager.replace_cookie(
-                account_id,
-                "unb=account-1; cookie2=new",
-                save_to_db=False,
-                shutdown_timeout=0.02,
-            )
-        )
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=create_app()),
             base_url="http://testserver",
         ) as client:
-            health_response = await asyncio.wait_for(
-                client.get("/health/live"),
-                timeout=0.5,
+            # Construct middleware before measuring whether listener shutdown
+            # blocks requests. Cold startup is a separate release smoke test.
+            await asyncio.wait_for(client.get("/health/live"), timeout=5)
+            old_task = loop.create_task(stubborn_old_listener())
+            manager.tasks[account_id] = old_task
+            manager._run_xianyu = replacement_listener
+            await asyncio.sleep(0)
+            replacement_call = loop.create_task(
+                manager.replace_cookie(
+                    account_id,
+                    "unb=account-1; cookie2=new",
+                    save_to_db=False,
+                    shutdown_timeout=0.02,
+                )
             )
-        done, _ = await asyncio.wait({replacement_call}, timeout=0.2)
-        completed_in_time = replacement_call in done
-        if not completed_in_time:
-            release_old_listener.set()
-        result = await replacement_call
+            try:
+                health_response = await asyncio.wait_for(
+                    client.get("/health/live"), timeout=0.5,
+                )
+                done, _ = await asyncio.wait({replacement_call}, timeout=0.2)
+                completed_in_time = replacement_call in done
+                if not completed_in_time:
+                    release_old_listener.set()
+                result = await replacement_call
 
-        self.assertTrue(completed_in_time)
-        self.assertEqual(health_response.status_code, 200)
-        self.assertEqual(health_response.json()["status"], "alive")
-        self.assertEqual(result["status"], "shutdown_timeout")
-        self.assertFalse(replacement_started.is_set())
-        self.assertIs(manager.tasks[account_id], old_task)
-        self.assertEqual(manager.cookies[account_id], "unb=account-1; cookie2=old")
-        release_old_listener.set()
-        await old_task
-        manager.tasks.pop(account_id, None)
+                self.assertTrue(completed_in_time)
+                self.assertEqual(health_response.status_code, 200)
+                self.assertEqual(health_response.json()["status"], "alive")
+                self.assertEqual(result["status"], "shutdown_timeout")
+                self.assertFalse(replacement_started.is_set())
+                self.assertIs(manager.tasks[account_id], old_task)
+                self.assertEqual(manager.cookies[account_id], "unb=account-1; cookie2=old")
+            finally:
+                # This fixture deliberately swallows cancellation. Always
+                # release it, including when a health assertion times out.
+                release_old_listener.set()
+                pending = {old_task, replacement_call, *manager.tasks.values()}
+                for task in pending:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.wait_for(asyncio.gather(*pending, return_exceptions=True), timeout=2)
+                manager.tasks.pop(account_id, None)

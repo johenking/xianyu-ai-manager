@@ -14,18 +14,29 @@ from utils.outbound_http import (
 
 
 class _FakeContent:
-    def __init__(self, body: bytes):
+    """Mimics aiohttp.StreamReader: the body may arrive in several network chunks."""
+
+    def __init__(self, body: bytes, chunks=None):
         self.body = body
+        self.chunks = list(chunks) if chunks is not None else [body]
+        self.read_calls = 0
 
     async def read(self, limit: int) -> bytes:
-        return self.body[:limit]
+        # Real aiohttp returns only what is already buffered (the first chunk), not `limit` bytes.
+        self.read_calls += 1
+        return self.chunks[0][:limit] if self.chunks else b""
+
+    async def iter_chunked(self, size: int):
+        for chunk in self.chunks:
+            for start in range(0, len(chunk), size):
+                yield chunk[start:start + size]
 
 
 class _FakeResponse:
-    def __init__(self, status: int, *, headers=None, body: bytes = b""):
+    def __init__(self, status: int, *, headers=None, body: bytes = b"", chunks=None):
         self.status = status
         self.headers = headers or {}
-        self.content = _FakeContent(body)
+        self.content = _FakeContent(body, chunks)
 
     async def __aenter__(self):
         return self
@@ -235,5 +246,49 @@ class OutboundRequestFlowTests(unittest.IsolatedAsyncioTestCase):
                     "GET",
                     "https://example.test/data",
                     max_response_bytes=4,
+                )
+        self.assertEqual(raised.exception.code, "response_too_large")
+
+    async def test_multi_chunk_body_is_read_to_completion(self):
+        # 2026-09-02 生产实测：118704 字节的 CDN 图只拿到 587 字节。StreamReader.read(n) 只回
+        # 缓冲区里已有的第一个 chunk；必须累读到 EOF，否则 Pillow 只会看到半张图。
+        calls = []
+        chunks = [b"\x89PNG" + b"a" * 1500, b"b" * 70000, b"c" * 4096, b"IEND"]
+        full_body = b"".join(chunks)
+        fake = _FakeResponse(200, headers={"Content-Type": "image/png"}, body=full_body, chunks=chunks)
+        with patch("utils.outbound_http.aiohttp.TCPConnector", _FakeConnector), patch(
+            "utils.outbound_http.aiohttp.ClientSession",
+            _fake_session([fake], calls),
+        ), patch(
+            "utils.outbound_http.resolve_public_http_url",
+            AsyncMock(return_value=_public_target("https://example.test/image.png")),
+        ):
+            response = await request_public_http(
+                "GET",
+                "https://example.test/image.png",
+                max_response_bytes=4 * 1024 * 1024,
+            )
+
+        self.assertEqual(len(response.body), len(full_body))
+        self.assertEqual(response.body, full_body)
+        self.assertEqual(fake.content.read_calls, 0, "must not rely on a single read(n)")
+
+    async def test_body_limit_is_enforced_across_chunks(self):
+        # 上限必须按累计字节生效：每个 chunk 单独看都没超，加起来超了也要失败关闭。
+        calls = []
+        chunks = [b"a" * 3000, b"b" * 3000, b"c" * 3000]
+        fake = _FakeResponse(200, body=b"".join(chunks), chunks=chunks)
+        with patch("utils.outbound_http.aiohttp.TCPConnector", _FakeConnector), patch(
+            "utils.outbound_http.aiohttp.ClientSession",
+            _fake_session([fake], calls),
+        ), patch(
+            "utils.outbound_http.resolve_public_http_url",
+            AsyncMock(return_value=_public_target("https://example.test/data")),
+        ):
+            with self.assertRaises(OutboundRequestError) as raised:
+                await request_public_http(
+                    "GET",
+                    "https://example.test/data",
+                    max_response_bytes=5000,
                 )
         self.assertEqual(raised.exception.code, "response_too_large")

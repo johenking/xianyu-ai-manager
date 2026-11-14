@@ -1,0 +1,250 @@
+.settlement-field,
+.inline-field {
+  min-width: 0;
+  max-width: 100%;
+}
+
+/* 保留原生选项与键盘操作，统一 WebKit 下拉控件的可点击高度。 */
+select.settlement-field,
+select.inline-field {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 44px;
+  min-height: 44px;
+  padding-right: 2rem;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%236b7280' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 0.65rem center;
+  background-size: 16px 16px;
+}
+
+.settlement-money {
+  max-width: 100%;
+}
+
+.monthly-workspace,
+.monthly-account-row {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.monthly-adjustments > summary::-webkit-details-marker,
+.settlement-center details > summary::-webkit-details-marker {
+  display: none;
+}
+
+.monthly-adjustments > summary::marker,
+.settlement-center details > summary::marker {
+  content: '';
+}
+
+.settlement-dirty-slot {
+  min-height: 41px;
+}
+
+.settlement-editor-dirty-slot {
+  min-height: 58px;
+}
+
+.settlement-editor-dirty-slot:empty {
+  display: none;
+}
+
+@media (min-width: 1024px) {
+  .settlement-responsive-table {
+    width: 100%;
+    table-layout: fixed;
+  }
+
+  .settlement-responsive-table th,
+  .settlement-responsive-table td {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .settlement-current-table th:nth-child(1) { width: 5%; }
+  .settlement-current-table th:nth-child(2) { width: 17%; }
+  .settlement-current-table th:nth-child(3) { width: 10%; }
+  .settlement-current-table th:nth-child(4) { width: 12%; }
+  .settlement-current-table th:nth-child(5) { width: 23%; }
+  .settlement-current-table th:nth-child(6) { width: 11%; }
+  .settlement-current-table th:nth-child(7) { width: 12%; }
+  .settlement-current-table th:nth-child(8) { width: 10%; }
+
+  .settlement-history-table th:nth-child(1) { width: 24%; }
+  .settlement-history-table th:nth-child(2) { width: 16%; }
+  .settlement-history-table th:nth-child(3) { width: 14%; }
+  .settlement-history-table th:nth-child(4) { width: 12%; }
+  .settlement-history-table th:nth-child(5) { width: 12%; }
+  .settlement-history-table th:nth-child(6) { width: 13%; }
+  .settlement-history-table th:nth-child(7) { width: 9%; }
+}
+
+@media (max-width: 1023px) {
+  /* iOS 会在聚焦小于 16px 的表单控件时自动放大页面。 */
+  .settlement-field,
+  .inline-field {
+    font-size: 16px !important;
+    line-height: 1.25rem;
+  }
+
+  .settlement-center button,
+  .settlement-touch {
+    min-height: 44px;
+  }
+
+  .settlement-tabs {
+    scrollbar-width: none;
+  }
+
+  .settlement-tabs::-webkit-scrollbar {
+    display: none;
+  }
+
+  .settlement-tab {
+    flex: 1 0 94px;
+    padding-inline: 0.5rem;
+    white-space: nowrap;
+  }
+
+  .settlement-dirty-slot {
+    min-height: 61px;
+  }
+
+  .settlement-table-wrap {
+    overflow: visible;
+  }
+
+  .settlement-responsive-table {
+    display: block;
+    width: 100%;
+    min-width: 0 !important;
+  }
+
+  .settlement-responsive-table thead {
+    position: absolute !important;
+    width: 1px !important;
+    height: 1px !important;
+    padding: 0 !important;
+    margin: -1px !important;
+    overflow: hidden !important;
+    clip: rect(0, 0, 0, 0) !important;
+    clip-path: inset(50%) !important;
+    white-space: nowrap !important;
+    border: 0 !important;
+  }
+
+  .settlement-responsive-table tbody {
+    display: grid;
+    gap: 0.75rem;
+    padding: 0.75rem;
+  }
+
+  .settlement-responsive-table .settlement-card-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    overflow: hidden;
+    border: 1px solid rgb(229 231 235 / 0.9);
+    border-radius: 0.875rem;
+    background: white;
+    box-shadow: 0 1px 2px rgb(0 0 0 / 0.03);
+  }
+
+  .settlement-responsive-table .settlement-card-row > td {
+    display: grid;
+    grid-column: 1 / -1;
+    grid-template-columns: minmax(96px, 0.72fr) minmax(0, 1.28fr);
+    align-items: start;
+    gap: 0.75rem;
+    width: auto;
+    min-width: 0 !important;
+    max-width: 100% !important;
+    padding: 0.625rem 0.75rem !important;
+    border-top: 1px solid rgb(243 244 246);
+    text-align: left !important;
+    overflow-wrap: anywhere;
+  }
+
+  .settlement-responsive-table .settlement-card-row > td:first-child {
+    border-top: 0;
+  }
+
+  .settlement-responsive-table .settlement-card-row > td::before {
+    content: attr(data-label);
+    grid-column: 1;
+    grid-row: 1;
+    min-width: 0;
+    padding-top: 0.15rem;
+    color: rgb(156 163 175);
+    font-size: 0.6875rem;
+    font-weight: 700;
+    line-height: 1rem;
+    overflow-wrap: anywhere;
+  }
+
+  .settlement-responsive-table .settlement-card-row > td > * {
+    grid-column: 2;
+    min-width: 0;
+  }
+
+  .settlement-current-table .settlement-card-row {
+    grid-template-columns: minmax(0, 1fr) 52px;
+  }
+
+  .settlement-current-table .settlement-card-row > td:nth-child(1) {
+    display: flex;
+    grid-column: 2;
+    grid-row: 1;
+    align-items: flex-start;
+    justify-content: center;
+    border-top: 0;
+    padding: 0.5rem 0.5rem 0.25rem 0 !important;
+  }
+
+  .settlement-current-table .settlement-card-row > td:nth-child(1)::before {
+    display: none;
+  }
+
+  .settlement-current-table .settlement-card-row > td:nth-child(1) > * {
+    grid-column: auto;
+  }
+
+  .settlement-current-table .settlement-card-row > td:nth-child(2) {
+    grid-column: 1;
+    grid-row: 1;
+    border-top: 0;
+    padding-right: 0.25rem !important;
+  }
+
+  .settlement-current-table .settlement-card-row > td:nth-child(n + 3) {
+    grid-column: 1 / -1;
+  }
+
+  .settlement-responsive-table .settlement-card-action > button {
+    width: 100%;
+    max-width: 100%;
+  }
+
+  .settlement-checkbox-target {
+    display: inline-flex;
+    min-width: 44px;
+    min-height: 44px;
+    align-items: center;
+    justify-content: flex-start;
+    cursor: pointer;
+  }
+
+  .settlement-money {
+    display: inline-block;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+}
+
+@media (max-width: 420px) {
+  .settlement-responsive-table .settlement-card-row > td {
+    grid-template-columns: minmax(82px, 0.64fr) minmax(0, 1.36fr);
+    gap: 0.625rem;
+  }
+}

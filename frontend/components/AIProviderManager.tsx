@@ -24,6 +24,7 @@ type ProviderForm = {
   api_key: string;
   api_key_action: 'keep' | 'set' | 'clear';
   default_model: string;
+  vision_model: string;
   models: string[];
   is_default: boolean;
 };
@@ -36,6 +37,8 @@ const emptyForm = (preset?: AIProviderPreset): ProviderForm => ({
   api_key: '',
   api_key_action: 'keep',
   default_model: preset?.default_model || '',
+  // 预设里没有视觉模型这个概念，新建平台一律留空＝不支持图片。
+  vision_model: '',
   models: [],
   is_default: false,
 });
@@ -65,6 +68,7 @@ const AIProviderManager: React.FC = () => {
   const choosePreset = (presetKey: string) => {
     const preset = presets[presetKey];
     if (!preset) return;
+    // 刻意不覆盖 vision_model：预设里没有这个概念，覆盖会让用户切一下预设就丢掉已填的值。
     setForm((current) => current ? ({
       ...current,
       preset: presetKey,
@@ -85,6 +89,7 @@ const AIProviderManager: React.FC = () => {
     api_key: '',
     api_key_action: 'keep',
     default_model: provider.default_model,
+    vision_model: provider.vision_model || '',
     models: provider.models || [],
     is_default: provider.is_default,
   });
@@ -137,6 +142,7 @@ const AIProviderManager: React.FC = () => {
           api_key: form.api_key,
           api_key_action: form.api_key ? 'set' : form.api_key_action,
           default_model: form.default_model,
+          vision_model: form.vision_model.trim(),
           models: form.models,
           is_default: form.is_default,
         });
@@ -148,6 +154,7 @@ const AIProviderManager: React.FC = () => {
           base_url: form.base_url,
           api_key: form.api_key,
           default_model: form.default_model,
+          vision_model: form.vision_model.trim(),
           models: form.models,
           is_default: form.is_default,
         });
@@ -229,7 +236,7 @@ const AIProviderManager: React.FC = () => {
       {providers.map((provider) => <div key={provider.id} className="flex flex-col gap-3 bg-white px-4 py-4 lg:flex-row lg:items-center">
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2"><span className="font-extrabold text-gray-900">{provider.name}</span>{provider.is_default && <span className="rounded-md bg-[#FFE815] px-2 py-0.5 text-[11px] font-bold text-black">默认</span>}<StatusBadge state={provider.verification_status === 'verified' ? 'ready' : provider.verification_status === 'failed' ? 'error' : 'dirty'} label={provider.verification_status === 'verified' ? '已验证' : provider.verification_status === 'failed' ? '验证失败' : '待验证'} /></div>
-          <div className="mt-1 truncate text-xs text-gray-500">{provider.default_model || '未填写模型'} · {provider.api_key_masked || '未配置 Key'} · {provider.base_url}</div>
+          <div className="mt-1 truncate text-xs text-gray-500">{provider.default_model || '未填写模型'} · 视觉：{provider.vision_model || '未开'} · {provider.api_key_masked || '未配置 Key'} · {provider.base_url}</div>
         </div>
         <div className="flex gap-2">
           <IconButton label="刷新模型" busy={busy === `refresh-${provider.id}`} icon={RefreshCw} onClick={() => void refresh(provider)} />
@@ -255,6 +262,10 @@ const AIProviderManager: React.FC = () => {
           </div>
           <ModelSelector models={form.models} value={form.default_model} onChange={(default_model) => setForm({ ...form, default_model })} disabled={busy === 'save'} />
         </div>
+      </div>
+      <div>
+        <TextField label="视觉模型" value={form.vision_model} onChange={(vision_model) => setForm({ ...form, vision_model })} placeholder="留空＝该平台不支持图片" />
+        <p className="mt-1 text-xs text-gray-500">买家发图时改用这个模型；留空则带图消息不请求模型，直接回固定引导语。灰度做法：另建一份平台配置只在它上面填，再把要试的账号绑过去。</p>
       </div>
       <TextField label="API 地址" value={form.base_url} onChange={(base_url) => setForm({ ...form, base_url })} />
       <label className="block text-sm font-bold text-gray-800">API Key<div className="relative mt-2"><input type={showKey ? 'text' : 'password'} value={form.api_key} onChange={(e) => setForm({ ...form, api_key: e.target.value, api_key_action: e.target.value ? 'set' : 'keep' })} placeholder={form.id ? '留空保持原 Key' : '输入平台 API Key'} className="ios-input h-11 w-full rounded-xl px-3 pr-11 font-mono font-normal" /><button type="button" aria-label={showKey ? '隐藏平台密钥' : '显示平台密钥'} onClick={() => setShowKey(!showKey)} className="absolute right-2 top-1/2 -translate-y-1/2 rounded-lg p-2 text-gray-500 hover:bg-gray-100">{showKey ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}</button></div></label>

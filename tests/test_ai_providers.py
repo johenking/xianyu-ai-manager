@@ -470,6 +470,90 @@ class AIProviderRouteTests(unittest.TestCase):
                 reply_server._normalize_provider_payload({**base, "base_url": url})
 
 
+VISION_MODEL = "deepseek-v4-flash-vision-exp"
+
+
+class AIProviderVisionModelRouteTests(unittest.TestCase):
+    """vision_model 要能经接口存进去、读回来，且留空绝不被预设回填。"""
+
+    def setUp(self):
+        handle, self.db_path = tempfile.mkstemp(suffix=".db")
+        os.close(handle)
+        self.db = DBManager(self.db_path)
+        self._patcher = patch.object(reply_server, "db_manager", self.db)
+        self._patcher.start()
+        self.user = {"user_id": 1}
+
+    def tearDown(self):
+        self._patcher.stop()
+        self.db.conn.close()
+        os.unlink(self.db_path)
+
+    def _create(self, **overrides):
+        payload = reply_server.AIProviderProfileCreate(**{
+            "name": "DeepSeek",
+            "provider_type": "openai_compatible",
+            "preset": "deepseek",
+            "base_url": "https://api.deepseek.com",
+            "api_key": "sk-test-key",
+            "default_model": "deepseek-v4-flash",
+            **overrides,
+        })
+        return reply_server.create_ai_provider(payload, self.user)
+
+    def _update(self, profile_id, **fields):
+        return reply_server.update_ai_provider(
+            profile_id, reply_server.AIProviderProfileUpdate(**fields), self.user
+        )
+
+    def test_create_persists_and_returns_vision_model(self):
+        created = self._create(name="视觉平台", vision_model=VISION_MODEL)
+
+        self.assertEqual(created["vision_model"], VISION_MODEL)
+        self.assertEqual(
+            self.db.get_ai_provider_profile(created["id"], 1)["vision_model"],
+            VISION_MODEL,
+        )
+
+    def test_blank_vision_model_is_never_backfilled_from_the_preset(self):
+        """default_model 空值会回退预设默认模型；vision_model 绝不许照抄这个行为。"""
+        for preset in ("deepseek", "openai", "custom"):
+            with self.subTest(preset=preset):
+                created = self._create(name=f"纯文本-{preset}", preset=preset)
+                self.assertEqual(created["vision_model"], "")
+                self.assertNotEqual(created["default_model"], "")
+
+    def test_update_sets_then_clears_vision_model(self):
+        profile_id = self._create(name="平台")["id"]
+
+        self.assertEqual(self._update(profile_id, vision_model=VISION_MODEL)["vision_model"], VISION_MODEL)
+        self.assertEqual(self._update(profile_id, vision_model="")["vision_model"], "")
+
+    def test_update_without_the_field_keeps_the_current_value(self):
+        profile_id = self._create(name="平台", vision_model=VISION_MODEL)["id"]
+
+        updated = self._update(profile_id, name="改个名字")
+
+        self.assertEqual(updated["name"], "改个名字")
+        self.assertEqual(updated["vision_model"], VISION_MODEL)
+
+    def test_list_endpoint_exposes_vision_model(self):
+        self._create(name="视觉平台", vision_model=VISION_MODEL)
+
+        providers = reply_server.list_ai_providers(self.user)["providers"]
+
+        self.assertEqual([item["vision_model"] for item in providers], [VISION_MODEL])
+
+    def test_vision_model_length_is_bounded_like_default_model(self):
+        with self.assertRaises(ValidationError):
+            reply_server.AIProviderProfileCreate(
+                name="超长",
+                base_url="https://api.deepseek.com",
+                api_key="sk-test-key",
+                vision_model="v" * (reply_server.AI_MODEL_NAME_MAX_LENGTH + 1),
+            )
+
+
 class AIReplyOutboundTests(unittest.TestCase):
     def test_runtime_openai_compatible_call_uses_guarded_request(self):
         engine = AIReplyEngine()

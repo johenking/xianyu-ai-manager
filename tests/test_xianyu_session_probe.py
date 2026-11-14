@@ -1,5 +1,6 @@
 import json
 import unittest
+from unittest.mock import call, patch
 
 import httpx
 
@@ -339,7 +340,8 @@ class XianyuSessionProbeTests(unittest.TestCase):
         self.assertEqual(result.cookies["x5sec"], "verification-cookie")
 
     def test_sync_probe_retries_a_dropped_connection_on_a_fresh_client(self):
-        # 隧道代理空闲后会掐掉首个 CONNECT，重试必须换新连接而不是复用死连接。
+        # 隧道代理空闲后会掐掉首个 CONNECT，重试必须换新连接而不是复用死连接，
+        # 且重试前要退避——背靠背的两次尝试会一起落进隧道刚被掐的同一瞬间。
         factory = ScriptedClientFactory(
             ScriptedSyncClient,
             [
@@ -348,36 +350,48 @@ class XianyuSessionProbeTests(unittest.TestCase):
             ],
         )
 
-        result = probe_message_session_sync(
-            "unb=9988; cookie2=old; _m_h5_tk=stale-token_1000000000000",
-            "Mozilla/5.0 Synthetic Chrome/150.0.0.0 Safari/537.36",
-            client_factory=factory,
-        )
+        with patch("utils.xianyu_session_probe.time.sleep") as fake_sleep:
+            result = probe_message_session_sync(
+                "unb=9988; cookie2=old; _m_h5_tk=stale-token_1000000000000",
+                "Mozilla/5.0 Synthetic Chrome/150.0.0.0 Safari/537.36",
+                client_factory=factory,
+            )
 
         self.assertTrue(result.succeeded)
         self.assertEqual(len(factory.clients), 2)
         self.assertEqual(len(factory.clients[0].calls), 1)
         self.assertEqual(len(factory.clients[1].calls), 1)
+        self.assertEqual(fake_sleep.call_args_list, [call(0.5)])
 
-    def test_sync_probe_retries_transport_errors_at_most_once(self):
-        for first, second in (
-            (httpx.ReadError("synthetic drop"), httpx.ConnectError("synthetic refuse")),
-            (httpx.ProxyError("synthetic proxy"), httpx.RemoteProtocolError("synthetic eof")),
+    def test_sync_probe_retries_transport_errors_at_most_twice(self):
+        for errors in (
+            (
+                httpx.ReadError("synthetic drop"),
+                httpx.ConnectError("synthetic refuse"),
+                httpx.ReadError("synthetic drop again"),
+            ),
+            (
+                httpx.ProxyError("synthetic proxy"),
+                httpx.RemoteProtocolError("synthetic eof"),
+                httpx.ProxyError("synthetic proxy again"),
+            ),
         ):
-            with self.subTest(first=type(first).__name__):
+            with self.subTest(first=type(errors[0]).__name__):
                 factory = ScriptedClientFactory(
-                    ScriptedSyncClient, [[first], [second]]
+                    ScriptedSyncClient, [[errors[0]], [errors[1]], [errors[2]]]
                 )
 
-                result = probe_message_session_sync(
-                    "unb=9988; cookie2=old; _m_h5_tk=stale-token_1000000000000",
-                    "Mozilla/5.0 Synthetic Chrome/150.0.0.0 Safari/537.36",
-                    client_factory=factory,
-                )
+                with patch("utils.xianyu_session_probe.time.sleep") as fake_sleep:
+                    result = probe_message_session_sync(
+                        "unb=9988; cookie2=old; _m_h5_tk=stale-token_1000000000000",
+                        "Mozilla/5.0 Synthetic Chrome/150.0.0.0 Safari/537.36",
+                        client_factory=factory,
+                    )
 
                 self.assertEqual(result.status, PROBE_RETRYABLE_ERROR)
                 self.assertEqual(result.error_code, "token_probe_exception")
-                self.assertEqual(len(factory.clients), 2)
+                self.assertEqual(len(factory.clients), 3)
+                self.assertEqual(fake_sleep.call_args_list, [call(0.5), call(0.5)])
 
     def test_sync_probe_does_not_retry_timeouts_or_unexpected_errors(self):
         # 超时已经烧掉整个预算，再来一次只会把 25s 变成 50s。
@@ -389,15 +403,17 @@ class XianyuSessionProbeTests(unittest.TestCase):
             with self.subTest(error=type(error).__name__):
                 factory = ScriptedClientFactory(ScriptedSyncClient, [[error]])
 
-                result = probe_message_session_sync(
-                    "unb=9988; cookie2=old; _m_h5_tk=stale-token_1000000000000",
-                    "Mozilla/5.0 Synthetic Chrome/150.0.0.0 Safari/537.36",
-                    client_factory=factory,
-                )
+                with patch("utils.xianyu_session_probe.time.sleep") as fake_sleep:
+                    result = probe_message_session_sync(
+                        "unb=9988; cookie2=old; _m_h5_tk=stale-token_1000000000000",
+                        "Mozilla/5.0 Synthetic Chrome/150.0.0.0 Safari/537.36",
+                        client_factory=factory,
+                    )
 
                 self.assertEqual(result.status, PROBE_RETRYABLE_ERROR)
                 self.assertEqual(result.error_code, "token_probe_exception")
                 self.assertEqual(len(factory.clients), 1)
+                fake_sleep.assert_not_called()
 
 
 class XianyuSessionProbeAsyncTests(unittest.IsolatedAsyncioTestCase):
@@ -459,50 +475,57 @@ class XianyuSessionProbeAsyncTests(unittest.IsolatedAsyncioTestCase):
             ],
         )
 
-        result = await probe_message_session_async(
-            "unb=9988; cookie2=old; _m_h5_tk=stale-token_1000000000000",
-            "Mozilla/5.0 Synthetic Chrome/150.0.0.0 Safari/537.36",
-            client_factory=factory,
-        )
+        with patch("utils.xianyu_session_probe.asyncio.sleep") as fake_sleep:
+            result = await probe_message_session_async(
+                "unb=9988; cookie2=old; _m_h5_tk=stale-token_1000000000000",
+                "Mozilla/5.0 Synthetic Chrome/150.0.0.0 Safari/537.36",
+                client_factory=factory,
+            )
 
         self.assertTrue(result.succeeded)
         self.assertEqual(len(factory.clients), 2)
         self.assertEqual(len(factory.clients[0].calls), 1)
         self.assertEqual(len(factory.clients[1].calls), 1)
+        self.assertEqual(fake_sleep.call_args_list, [call(0.5)])
 
-    async def test_async_probe_retries_transport_errors_at_most_once(self):
+    async def test_async_probe_retries_transport_errors_at_most_twice(self):
         factory = ScriptedClientFactory(
             ScriptedAsyncClient,
             [
                 [httpx.ReadError("synthetic drop")],
                 [httpx.ConnectError("synthetic refuse")],
+                [httpx.ReadError("synthetic drop again")],
             ],
         )
 
-        result = await probe_message_session_async(
-            "unb=9988; cookie2=old; _m_h5_tk=stale-token_1000000000000",
-            "Mozilla/5.0 Synthetic Chrome/150.0.0.0 Safari/537.36",
-            client_factory=factory,
-        )
+        with patch("utils.xianyu_session_probe.asyncio.sleep") as fake_sleep:
+            result = await probe_message_session_async(
+                "unb=9988; cookie2=old; _m_h5_tk=stale-token_1000000000000",
+                "Mozilla/5.0 Synthetic Chrome/150.0.0.0 Safari/537.36",
+                client_factory=factory,
+            )
 
         self.assertEqual(result.status, PROBE_RETRYABLE_ERROR)
         self.assertEqual(result.error_code, "token_probe_exception")
-        self.assertEqual(len(factory.clients), 2)
+        self.assertEqual(len(factory.clients), 3)
+        self.assertEqual(fake_sleep.call_args_list, [call(0.5), call(0.5)])
 
     async def test_async_probe_does_not_retry_timeouts(self):
         factory = ScriptedClientFactory(
             ScriptedAsyncClient, [[httpx.ReadTimeout("synthetic timeout")]]
         )
 
-        result = await probe_message_session_async(
-            "unb=9988; cookie2=old; _m_h5_tk=stale-token_1000000000000",
-            "Mozilla/5.0 Synthetic Chrome/150.0.0.0 Safari/537.36",
-            client_factory=factory,
-        )
+        with patch("utils.xianyu_session_probe.asyncio.sleep") as fake_sleep:
+            result = await probe_message_session_async(
+                "unb=9988; cookie2=old; _m_h5_tk=stale-token_1000000000000",
+                "Mozilla/5.0 Synthetic Chrome/150.0.0.0 Safari/537.36",
+                client_factory=factory,
+            )
 
         self.assertEqual(result.status, PROBE_RETRYABLE_ERROR)
         self.assertEqual(result.error_code, "token_probe_exception")
         self.assertEqual(len(factory.clients), 1)
+        fake_sleep.assert_not_called()
 
 
 if __name__ == "__main__":

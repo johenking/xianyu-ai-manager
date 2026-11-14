@@ -13,9 +13,12 @@ import {
   cookieFingerprint,
   cookieQueryPlans,
   formatConsoleError,
+  consoleErrorCode,
   isAllowedImportUrl,
   isAllowedCookie,
   isConsolePageUrl,
+  isHumanVerificationResponse,
+  isRetryableConsoleResponse,
   mergeCookieRecords,
   parsePairingBundle,
   selectCookieStore,
@@ -96,6 +99,11 @@ test('surfaces FastAPI object details instead of [object Object]', () => {
     'Field required',
   );
   assert.equal(formatConsoleError({ detail: '配对码错误' }, 403), '配对码错误');
+  assert.equal(consoleErrorCode({ detail: { code: 'human_verification_required' } }), 'human_verification_required');
+  assert.equal(isHumanVerificationResponse({ detail: { code: 'human_verification_required' } }), true);
+  assert.equal(isHumanVerificationResponse({ detail: { code: 'illegal_access' } }), false);
+  assert.equal(isRetryableConsoleResponse({}, 503), true);
+  assert.equal(isRetryableConsoleResponse({ detail: { code: 'session_probe_retryable' } }, 409), true);
 });
 
 test('encodes URL-safe device proof material and distinguishes Edge', () => {
@@ -180,7 +188,7 @@ test('manifest provides a strict MV3 current-device bridge', async () => {
   assert.deepEqual(manifest.background, { service_worker: 'background.js', type: 'module' });
   assert.deepEqual(manifest.content_scripts[0].matches, ['https://xianyu.cxywjx.top/*']);
   assert.deepEqual(manifest.content_scripts[0].js, ['content.js']);
-  assert.equal(manifest.version, '1.2.3');
+  assert.equal(manifest.version, '1.2.4');
   assert.equal(manifest.host_permissions.length, 5);
   for (const suffix of ALLOWED_SUFFIXES) {
     assert.equal(
@@ -200,9 +208,9 @@ test('popup code never writes sensitive values to extension storage', async () =
   assert.equal(/chrome\.storage|localStorage|sessionStorage/.test(popup), false);
   assert.equal(isAllowedCookie({ domain: '.taobao.com' }), true);
   assert.equal(isAllowedCookie({ domain: '.example.com' }), false);
-  assert.match(popup, /collectAllowedCookies/);
-  assert.match(popup, /formatConsoleError/);
-  assert.match(popup, /session_probe_retryable/);
+  assert.match(popup, /XMC_MANUAL_IMPORT_START/);
+  assert.match(popup, /XMC_MANUAL_IMPORT_STATUS/);
+  assert.match(popup, /verification_required/);
   assert.equal(popup.includes('当前标签页不是闲鱼或淘宝官方页面'), false);
   assert.equal(/getAll\(\{ storeId:/.test(popup), false);
 });
@@ -213,6 +221,12 @@ test('background keeps secrets out of persistent extension storage', async () =>
   assert.equal(/storage\.(local|sync)|localStorage|sessionStorage/.test(background), false);
   assert.equal(/storage\.(local|sync)|localStorage|sessionStorage/.test(content), false);
   assert.match(background, /storage\.session/);
+  assert.match(background, /MANUAL_IMPORT_KEY/);
+  assert.match(background, /XMC_MANUAL_IMPORT_START/);
+  assert.match(background, /human_verification_required|isHumanVerificationResponse/);
+  assert.match(background, /https:\/\/www\.goofish\.com\/im/);
+  assert.match(background, /runManualImport/);
+  assert.equal(/MANUAL_IMPORT_KEY[\s\S]{0,1200}cookies\s*:/.test(background), false);
   assert.match(background, /indexedDB/);
   assert.match(background, /generateKey\([\s\S]*false/);
   assert.match(background, /requireConsoleSender\(sender\)/);

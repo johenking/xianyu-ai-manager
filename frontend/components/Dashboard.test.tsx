@@ -17,6 +17,9 @@ vi.mock('../services/api', () => ({
   getItemMetricStatus: vi.fn(),
   getGlobalDashboardSummary: vi.fn(),
   getAdminAgentSummary: vi.fn(),
+  getDashboardInventory: vi.fn(),
+  getDashboardLayout: vi.fn(),
+  saveDashboardLayout: vi.fn(),
 }));
 
 vi.mock('@number-flow/react', () => ({

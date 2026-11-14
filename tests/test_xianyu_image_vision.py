@@ -18,9 +18,9 @@ from utils.xianyu_message import (
 )
 
 
-def _png_bytes() -> bytes:
+def _png_bytes(size=(2, 3)) -> bytes:
     output = BytesIO()
-    Image.new('RGB', (2, 3), 'white').save(output, format='PNG')
+    Image.new('RGB', size, 'white').save(output, format='PNG')
     return output.getvalue()
 
 
@@ -90,7 +90,9 @@ class AIImageRequestTests(unittest.TestCase):
         self.engine = AIReplyEngine()
         self.settings = {
             'provider_type': 'openai_compatible',
-            'model_name': 'vision-model',
+            'model_name': 'text-model',
+            # 平台已配置视觉模型，图片才允许下载并送进请求。
+            'vision_model': 'vision-exp-model',
             'base_url': 'https://relay.example.test/v1',
             'api_key': 'test-key',
         }
@@ -112,6 +114,101 @@ class AIImageRequestTests(unittest.TestCase):
         self.assertNotIn('gw.alicdn.com', parts[0]['image_url']['url'])
         self.assertEqual(request_mock.call_args.args[:2], ('GET', 'https://gw.alicdn.com/test/image.png'))
         self.assertTrue(request_mock.call_args.kwargs['require_https'])
+
+    def test_cdn_download_sends_browser_identity_headers_only(self):
+        # 2026-09-02 生产出口实测：img.alicdn.com 对 aiohttp 默认 UA 在缓存 MISS 时回 420 反爬惩罚页，
+        # 浏览器 UA 才 200。请求头必须恰好是 Accept + Referer + 浏览器 UA，且绝不能带卖家凭据。
+        response = PublicHTTPResponse(
+            status=200,
+            headers={'Content-Type': 'image/png'},
+            body=_png_bytes(),
+        )
+        with patch('ai_reply_engine.request_public_http_sync', return_value=response) as request_mock:
+            self.engine._prepare_image_parts(
+                self.settings,
+                [ImageReference('https://img.alicdn.com/imgextra/i1/1/O1CN_!!1-0-xy_chat.jpg')],
+            )
+
+        sent = request_mock.call_args.kwargs['headers']
+        self.assertEqual(
+            sent,
+            {
+                'Accept': 'image/jpeg,image/png,image/gif,image/webp',
+                'Referer': 'https://www.goofish.com/',
+                'User-Agent': AIReplyEngine.AI_IMAGE_FETCH_USER_AGENT,
+            },
+        )
+        self.assertTrue(sent['User-Agent'].startswith('Mozilla/5.0 '))
+        self.assertIn('Chrome/', sent['User-Agent'])
+        self.assertNotIn('aiohttp', sent['User-Agent'].lower())
+        self.assertFalse({key.lower() for key in sent} & {'cookie', 'authorization'})
+
+    def test_non_200_image_responses_are_logged_without_url_path(self):
+        for status in (403, 404):
+            with self.subTest(status=status):
+                response = PublicHTTPResponse(
+                    status=status,
+                    headers={'Content-Type': 'text/html; charset=utf-8'},
+                    body=b'<html>blocked</html>',
+                )
+                with (
+                    patch('ai_reply_engine.request_public_http_sync', return_value=response),
+                    patch('ai_reply_engine.logger.warning') as warning,
+                    self.assertRaises(ValueError),
+                ):
+                    self.engine._prepare_image_parts(
+                        self.settings,
+                        [ImageReference('https://gw.alicdn.com/test/image.png')],
+                    )
+
+                message = warning.call_args.args[0]
+                self.assertIn(f'status={status}', message)
+                self.assertIn('content_type=text/html', message)
+                self.assertIn('bytes=20', message)
+                self.assertNotIn('/test/image.png', message)
+
+    def test_valid_image_body_survives_non_image_content_type(self):
+        response = PublicHTTPResponse(
+            status=200,
+            headers={'Content-Type': 'application/octet-stream'},
+            body=_png_bytes(),
+        )
+        with patch('ai_reply_engine.request_public_http_sync', return_value=response):
+            parts = self.engine._prepare_image_parts(
+                self.settings,
+                [ImageReference('https://gw.alicdn.com/test/image.png')],
+            )
+
+        self.assertTrue(parts[0]['image_url']['url'].startswith('data:image/png;base64,'))
+
+    def test_corrupt_image_body_is_rejected_after_response_check(self):
+        response = PublicHTTPResponse(
+            status=200,
+            headers={'Content-Type': 'image/png'},
+            body=b'not-an-image',
+        )
+        with (
+            patch('ai_reply_engine.request_public_http_sync', return_value=response),
+            self.assertRaisesRegex(ValueError, 'could not be decoded'),
+        ):
+            self.engine._prepare_image_parts(
+                self.settings,
+                [ImageReference('https://gw.alicdn.com/test/image.png')],
+            )
+
+    def test_large_image_dimensions_are_allowed_within_response_byte_limit(self):
+        response = PublicHTTPResponse(
+            status=200,
+            headers={'Content-Type': 'image/png'},
+            body=_png_bytes((5001, 5000)),
+        )
+        with patch('ai_reply_engine.request_public_http_sync', return_value=response):
+            parts = self.engine._prepare_image_parts(
+                self.settings,
+                [ImageReference('https://gw.alicdn.com/test/image.png')],
+            )
+
+        self.assertTrue(parts[0]['image_url']['url'].startswith('data:image/png;base64,'))
 
     def test_non_cdn_image_is_rejected_before_download(self):
         with (

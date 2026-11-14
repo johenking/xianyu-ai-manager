@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import ItemList from './ItemList';
 import ToastViewport, { clearToasts } from './ui/Toast';
@@ -124,6 +124,31 @@ describe('ItemList account filtering', () => {
     clearToasts();
     cleanup();
     vi.clearAllMocks();
+  });
+
+  it('does not let a late empty response replace the newly selected account products', async () => {
+    let finishOld!: (items: any[]) => void;
+    vi.mocked(getItemsByCookie).mockImplementationOnce(() => new Promise((resolve) => { finishOld = resolve; }));
+    render(<ItemList />);
+    await waitFor(() => expect(getItemsByCookie).toHaveBeenCalledWith('account-1'));
+    fireEvent.change(screen.getByLabelText('商品账号'), { target: { value: 'account-2' } });
+    await screen.findByText('账号二商品');
+    await act(async () => finishOld([]));
+    expect(screen.getByLabelText('商品账号')).toHaveValue('account-2');
+    expect(screen.getByText('账号二商品')).toBeInTheDocument();
+  });
+
+  it('keeps the current account visible when a previous account sync finishes', async () => {
+    let finishSync!: (result: any) => void;
+    vi.mocked(syncItemsFromAccount).mockImplementationOnce(() => new Promise((resolve) => { finishSync = resolve; }));
+    render(<ItemList />);
+    await screen.findByText('账号一商品');
+    fireEvent.click(screen.getByRole('button', { name: /同步商品/ }));
+    fireEvent.change(screen.getByLabelText('商品账号'), { target: { value: 'account-2' } });
+    await screen.findByText('账号二商品');
+    await act(async () => finishSync({ success: true, message: '商品同步完成' }));
+    expect(screen.getByText('账号二商品')).toBeInTheDocument();
+    expect(screen.queryByText('账号一商品')).not.toBeInTheDocument();
   });
 
   it('defaults to the first account and only shows all items after choosing all accounts', async () => {

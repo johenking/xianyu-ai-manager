@@ -31,6 +31,7 @@ Backend sessions are persisted in `auth_sessions` and expire after 30 days. Neve
 | Settings | User-owned `GET /api/settings/user-summary`, `PUT /api/settings/user-basic`; administrator-only `/api/settings/summary`, `/sections/{section}`, `/verify/{section}`, `/verify/smtp/confirm` |
 | AI providers | `GET/POST /api/ai/providers`, `PUT/DELETE /api/ai/providers/{id}`, `POST /api/ai/providers/discover-models`, `POST .../models/refresh`, `POST .../test` |
 | AI training | `POST /ai-reply-lab/reply/{cookie_id}`, `POST /ai-reply-lab/save/{cookie_id}`, `/ai-training-rules/{cookie_id}*` |
+| Ordinary reply feedback | `POST /ai-reply-feedback`, `GET /ai-reply-feedback/recent-replies`, `/ai-reply-feedback/candidates*`, `/ai-reply-feedback/versions*` |
 | Product knowledge | `/ai-item-knowledge/{cookie_id}/{item_id}*` |
 | Official account login | Web QR through `/qr-login/*`; headed Chrome QR/SMS/password through `POST /api/official-login/sessions`, `GET .../{session_id}`, owner-scoped `POST .../interact`, administrator-loopback `POST .../show-browser`, and `POST .../cancel`; compatibility `/password-login*` and `/official-window-login*` |
 | Account session | `GET /api/accounts/{cookie_id}/session-status`, `POST .../session-refresh`, `POST .../session-refresh/cancel`, `POST .../session-refresh/show-browser`, `PUT /cookies/{cid}/cookie-refresh-settings` |
@@ -41,6 +42,32 @@ Backend sessions are persisted in `auth_sessions` and expire after 30 days. Neve
 | Seller auto-rating | Account-owned `PUT /cookies/{cid}/auto-rate` |
 
 Routes below require `Authorization: Bearer $TOKEN` unless they are explicitly described as public.
+
+## Ordinary Reply Feedback And Conversation Contracts
+
+These endpoints were deployed in `ai-quality-20260914T121845Z` with schema `2026091403` on 2026-09-14 at 12:20 UTC. The public feedback endpoint rejects unauthenticated requests with 401. Conversation quality itself is in single-account `shadow`, so the new reply path is not yet sending its candidate to customers. Check `docs/handoff.md` for the dated runtime evidence and remaining acceptance work.
+
+### Event and delivery references
+
+`ai_conversations.event_id` identifies the platform message event. `reply_to_id` is the platform inbound event key as TEXT, including a numeric-looking event key; do not cast it to a database row ID. An explicitly recorded historical row reference is `metadata_json.reply_to_record_id`. New actual reply rows carry the buyer identity and reply-time knowledge version. Unknown historical knowledge versions remain unknown/zero instead of being filled from the current profile.
+
+The quality path uses `AI_REPLY_CONVERSATION_QUALITY_MODE=off|shadow|on` plus the explicit comma-separated `AI_REPLY_CONVERSATION_QUALITY_ACCOUNTS` allow-list. Empty or absent lists disable it. `shadow` does not send or update formal state. `on` persists inbound events before reply selection and validates model updates against the current buyer, product, source event, quoted text and generation. A late result cannot overwrite a newer event. Invite rewards, actual balance and periodic quota are different fact kinds.
+
+An optional model `next_request` describes information actually requested in its customer reply. It becomes the next pending question only after successful platform acknowledgement and an exact match to that sent reply. This supports “please tell me the displayed balance” without a question mark. Failed or ambiguous replies do not create confirmed questions; an unrelated location detour does not erase an unanswered request.
+
+### Review workflow
+
+`GET /ai-reply-feedback/recent-replies?cookie_id=<owned-account>` lists eligible automatic replies with the linked question. Only `assistant_generated` or `keyword` replies with `delivery_state=succeeded` are feedback targets. Drafts and uncertain delivery records are not silently promoted to success to populate the list.
+
+Submit `POST /ai-reply-feedback` with `reply_id`, `verdict` (`helpful` or `incorrect`), `reason_category`, optional `note`, and the required `correction_text` for an incorrect reply. Categories are `helpful`, `repeated_followup`, `omission`, `factual_error`, `unnecessary_order_block` and `seller_correction`. Both a helpful example and a correction create private review material; neither publishes knowledge automatically.
+
+Use `GET /ai-reply-feedback/candidates/{candidate_id}` to inspect the redacted source conversation, suggested draft, applicability/exclusions, and potential conflicts. `POST .../faq-draft` accepts the question, alternative phrasings, intent and `answers` keyed by an allowed trade stage. `*` means an unconditional fallback, not “the current buyer”; private or context-dependent examples cannot be made universally applicable merely by selecting another stage. A published FAQ is scoped to its account/product and consumed by the existing matcher after its cache refresh, normally within 60 seconds.
+
+`POST .../evaluations` records `suite_name`, `dataset_version`, `review_mode=manual_review` and individually reviewed cases. It records operator evidence; it does not launch a model benchmark or verify that a client-supplied score is true. Evaluation is bound to the draft hash. Editing the draft invalidates prior approval evidence. To approve, call `POST .../review` with `decision=approve` and the relevant `evaluation_id`. If the latest candidate response requires conflict confirmation, the operator must explicitly confirm it and submit both `confirm_conflicts=true` and the returned current `conflict_review_hash`. A stale conflict set is rejected.
+
+`POST .../publish` performs the reviewed publication and appends a version. `GET /ai-reply-feedback/versions` exposes version history; `POST /ai-reply-feedback/versions/{version_id}/rollback` returns the knowledge to the previous version without resetting live hit counts. Reads, draft edits, evaluation, review, publication and rollback all enforce current account ownership, including accounts transferred after the original feedback. Not-found and cross-owner references return 404, invalid content 400, stale/conflicting workflow state 409, and missing migration 503.
+
+Migrations `2026091401` (conversation state), `2026091402` (reply feedback) and `2026091403` (upgrade already-initialized development schemas) are additive. The older nine-value, no-column-list `support_context` writer is incompatible with the fourteen-column production table; upgrading these candidate tables does not make that old writer safe. Release and rollback require the exact approved image and independent execution evidence.
 
 ## Direct Registration And Password Recovery
 
@@ -186,11 +213,15 @@ The summary reports each value's source as `user` or `global`. The update accept
 ## Dashboard Summary
 
 ```bash
-curl -sS "$BASE_URL/api/dashboard/summary?range=7days" \
+curl -sS "$BASE_URL/api/dashboard/summary?range=today" \
   -H "Authorization: Bearer $TOKEN"
 ```
 
-时间范围支持 `today`、`yesterday`、`3days`、`7days`、`30days` 和 `custom`；自定义请求还要用 `YYYY-MM-DD` 传入 `start_date` 与 `end_date`。响应始终声明 `scope: user`，管理员也不例外，并返回 `stats`、`current`、`previous`、`item_names` 和解析后的日期边界。单日范围的 `trend_granularity` 为 `hour`，多日范围为 `day`。单日 `current.hourly_stats` 使用东八区保存的平台注册下单时间；服务端桶可能稀疏，仪表盘会补齐 24 小时。多日趋势继续使用 `current.daily_stats`。仪表盘营收使用 `paid_amount_fen`：`refunding` 保留，`refunded` 和 `cancelled` 排除，`refund_cancelled` 重新计入。前端应先渲染汇总，再请求 `/analytics/orders/valid` 获取明细行。
+省略 `range` 时默认 `today`，七日需显式传 `range=7days`。时间范围支持 `today`、`yesterday`、`3days`、`7days`、`30days` 和 `custom`；自定义请求还要用 `YYYY-MM-DD` 传入 `start_date` 与 `end_date`。响应始终声明 `scope: user`，管理员也不例外，并返回 `stats`、`current`、`previous`、`item_names` 和解析后的日期边界。单日范围的 `trend_granularity` 为 `hour`，多日范围为 `day`。单日 `current.hourly_stats` 使用东八区保存的平台注册下单时间；服务端桶可能稀疏，仪表盘会补齐 24 小时。多日趋势继续使用 `current.daily_stats`。仪表盘营收使用 `paid_amount_fen`：`refunding` 保留，`refunded` 和 `cancelled` 排除，`refund_cancelled` 重新计入。前端应先渲染汇总，再请求 `/analytics/orders/valid` 获取明细行。
+
+### 看板布局与兑换中心库存
+
+`GET/PUT /api/dashboard/layout` 以当前登录用户读写 `version: 1`、`cards: [{id, visible}]`，保存响应保留提交顺序；不接收其他用户的所有者参数。`daily_trend` 仍是兼容 ID，但新界面将其内容合入 `overview`，不列为独立编辑卡片；读取不自动写回，用户保存时该兼容项为不可见。`GET /api/dashboard/inventory` 仅管理员可用，返回兑换中心库存及同步状态。订单时段的 `/analytics/traffic` 保留 `hourly`、`weekday`，同时返回 `daily` 日期桶。字段、错误处理、缓存与多设备写入边界集中维护在[仪表盘契约](dashboard.md)，不要将布局结构版本误作结算草稿的 revision。
 
 ## AI Provider Profiles
 
@@ -299,8 +330,10 @@ Supported binding paths, in current UI order:
 
 - Web QR (recommended): `POST /qr-login/generate`, then poll `GET /qr-login/check/{session_id}`. The first QR image is rendered locally from official `codeContent`; `mobile_scan` keeps a scannable image while slider, face, SMS, interactive, and unknown verification hand off to the server browser or extension according to the current UI surface.
 - Server-side Chrome (fallback): `POST /api/official-login/sessions` with `{"mode":"qr","show_browser":true}` opens a headed Chromium window on the service host. The backend requires an authenticated console session and records unfamiliar source/Host values as warnings; the UI exposes this path only on loopback and the formal production hostname. Token validation, `unb` identity, persistence, and frontend confirmation are required before success.
-- Browser extension import: register an `extension` client-browser device for the signed session flow, or create a five-minute, owner-bound, single-use protocol-v2 pairing through `/api/browser-extension/pairings` for manual import. Extension detection is isolated to this entry.
+- Browser extension import: register an `extension` client-browser device for the signed session flow, or create a five-minute, owner-bound protocol-v2 pairing through `/api/browser-extension/pairings` for manual import. Extension detection is isolated to this entry. A successful import is single-use, while an official-message-page human-verification response keeps the same pairing reusable until its original expiry.
 - Manual Cookie: `POST /cookies` for a new account or `PUT /cookies/{cid}` to update an existing account.
+
+Manual pairing status is read through `GET /api/browser-extension/pairings/{pairing_id}`. Active states are `waiting`, `validating`, and `verification_required`; terminal states are `success`, `failed`, and `expired`. `/api/browser-extension/import` returns HTTP 409 with `human_verification_required` when Goofish requires a slider, but the pairing remains active. Extension `1.2.4` stores the pending bundle only in `chrome.storage.session`, opens or focuses `https://www.goofish.com/im`, and retries after relevant tab/Cookie changes or the bounded alarm. Do not create another pairing while that slider is in progress. Identity mismatch, rejected Cookie shape, illegal access, expiry, and other terminal errors still end the pairing.
 
 Start a server-side Chrome QR session from an authenticated console where the UI exposes that path:
 
@@ -386,13 +419,19 @@ An active refresh is account-scoped and single-flight. Repeated `POST .../sessio
 
 The password flow follows the current official Goofish page and remains sensitive to page and risk-control changes. Web QR, server-side Chrome, the extension, and manual Cookie binding remain human recovery options. The old `/qr-login/refresh-cookies`, `/qr-login/reset-cooldown/{cookie_id}`, and `/qr-login/cooldown-status/{cookie_id}` routes have been removed and are intentionally absent from OpenAPI.
 
+## AI Conversation State And Support
+
+The support-state schema is keyed by account, chat, buyer, and item; this is a partially implemented gray-release capability, not a full verified conversation contract. The runtime stores the current intent, selected order, pending question, diagnosis stage, buyer-confirmed facts, evidence summary, and expiry in `support_context`. Generated assistant text is not promoted to a fact. The quota flow asks whether the invitation process is complete before requesting a screenshot; fixed location and eligibility guidance is answered without a model round.
+
+Order questions use verified order status and separate fulfillment records. Multiple orders with the same relevant state can receive a shared answer; divergent states keep the candidate-selection step. `GET /support/tasks` and `GET /support/tasks/{task_id}` expose account-owned human follow-up records, while `POST /support/tasks/{task_id}` claims or closes a task. Closing with a resolution creates a draft FAQ entry for review; it does not publish a one-off case answer automatically.
+
 ## Invitation Fulfillment Bridge
 
 The invitation bridge is opt-in through `XIANYU_INVITE_BRIDGE_ENABLED` and uses the shared HMAC secret for internal service calls; it is separate from administrator bearer-token routes. Product scope comes only from `item_info.invite_auto_fulfillment`, and new synced products stay off until an operator enables the switch. Order entry still requires a positively classified `ordinary` order with a current direct-API `pending_ship` result; `lead` and `unknown` fail closed.
 
 `POST /internal/invite/send-message` is idempotent by `operationKey`. Both existing and newly created conversations wait for the matching `/r/MessageSend/sendByReceiverScope` response by message `mid`: a matching platform success returns `succeeded` with `platformAcknowledged=true`, an explicit rejection returns `failed`, and a missing or unknown post-write result returns `ambiguous`. Only `succeeded` may release the invitation service to `mark-fulfilled`; `submitted`, `ambiguous`, and `needs_review` stay closed and are not blindly resent.
 
-The maintained source is `/Users/mac/Documents/咸鱼监控台`; the installed runtime on this Mac is `/Users/mac/Library/Application Support/XianyuManager`. They are separate trees. Inspect the process listening on `8091` before a deployment, preserve runtime data, and compare the task-specific source/runtime diff instead of copying either tree wholesale. The counterpart invitation service currently runs from `/Users/mac/Projects/wo-f`.
+The maintained source is `/Users/mac/Documents/咸鱼监控台`; production runs in cloud container `app-a-cloud-app-a-1`. The Mac Application Support checkout is a frozen rollback copy. Compare task-specific container/source diffs before publishing. The counterpart invitation service currently runs from `/Users/mac/Projects/wo-f`.
 
 ## Recent Order Sync
 

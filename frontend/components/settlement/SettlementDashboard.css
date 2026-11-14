@@ -1,0 +1,37 @@
+.settlement-dashboard { container-type: inline-size; min-width: 0; color: #172033; }
+.settlement-dashboard .sd-metrics { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 12px; }
+.settlement-dashboard .sd-metric { display: flex; min-width: 0; align-items: center; gap: 14px; padding: 22px 18px; border: 1px solid #f0f1f4; border-radius: 18px; background: #fff; box-shadow: 0 3px 16px rgb(28 37 56 / 2%); }
+.settlement-dashboard .sd-icon { display: flex; align-items: center; justify-content: center; flex-shrink: 0; width: 48px; height: 52px; border-radius: 14px; }
+.settlement-dashboard .sd-gold { color: #c99600; background: #fff8df; }
+.settlement-dashboard .sd-blue { color: #347af3; background: #edf3ff; }
+.settlement-dashboard .sd-green { color: #15975e; background: #e9f8f0; }
+.settlement-dashboard .sd-violet { color: #7b6dde; background: #f0edff; }
+.settlement-dashboard .sd-metric-copy { min-width: 0; }
+.settlement-dashboard h3 { margin: 0; font-size: 13px; line-height: 1.6; font-weight: 750; }
+.settlement-dashboard .sd-metric h3 { color: #737d90; font-size: 12px; }
+.settlement-dashboard .sd-value { display: block; margin-top: 4px; font-size: clamp(18px,2.15cqw,26px); line-height: 1.3; font-weight: 800; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.settlement-dashboard .sd-hint { margin: 6px 0 0; color: #8590a3; font-size: 10px; line-height: 1.6; overflow-wrap: anywhere; }
+.settlement-dashboard .sd-up { color: #15975e; }
+.settlement-dashboard .sd-down { color: #d05d66; }
+.settlement-dashboard .sd-load-note { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 8px; color: #82704b; font-size: 11px; }
+.settlement-dashboard .sd-load-note button { display: flex; align-items: center; gap: 5px; min-height: 32px; padding: 5px 9px; background: #fff; border: 1px solid #e8eaf0; border-radius: 8px; }
+.settlement-dashboard .sd-load-note button:disabled { opacity: .5; cursor: wait; }
+.settlement-dashboard select:focus-visible, .settlement-dashboard summary:focus-visible, .settlement-dashboard button:focus-visible { outline: 2px solid #c6a31b; outline-offset: 3px; }
+.settlement-dashboard .sd-review-action { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 12px; margin-top: 10px; }
+.settlement-dashboard .sd-review-action > span { font-size: 11px; line-height: 1.6; color: #7b8597; }
+.settlement-dashboard .sd-review-action > button { min-height: 44px; padding-inline: 12px; font-size: 12px; }
+.settlement-dashboard .sd-fallback { padding: 14px 18px; border: 1px solid #f0f1f4; border-radius: 18px; background: #fff; }
+.settlement-dashboard .sd-empty { color: #8590a3; font-size: 12px; line-height: 1.7; }
+@container (max-width: 960px) {
+  .settlement-dashboard .sd-metrics { grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .settlement-dashboard .sd-value { font-size: 24px; }
+}
+@container (max-width: 540px) {
+  .settlement-dashboard .sd-metric { padding: 16px 14px; gap: 10px; }
+  .settlement-dashboard .sd-icon { width: 38px; height: 44px; }
+  .settlement-dashboard .sd-value { font-size: 20px; }
+}
+@container (max-width: 420px) {
+  .settlement-dashboard .sd-metrics { grid-template-columns: minmax(0,1fr); }
+  .settlement-dashboard .sd-value { font-size: 24px; }
+}

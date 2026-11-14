@@ -1,5 +1,7 @@
 # Architecture
 
+生产与前端身份统一从[当前交接](handoff.md)、`outputs/frontend-current-release.json`及对应带时间的运行收据核对，不把架构说明中的历史镜像当成现网。月内结算于2026-09-16发布，运行复核与证据见[结算发布记录](../outputs/settlement-monthly-20260916/verification-record.md)。
+
 ## System Shape
 
 Xianyu AI Manager is a FastAPI + SQLite + React/Vite application for Xianyu account operations, auto-reply, order handling, product-bound card delivery, seller auto-rating, and product knowledge.
@@ -11,10 +13,22 @@ Main runtime path:
 3. `reply_server.py` keeps endpoint implementations compatible while `api_routers.py` groups routes into auth, account, AI, order, settings, content, admin, system, invitation-bridge, and frontend `APIRouter` domains.
 4. `db_manager.py` retains the compatibility persistence facade. New domain SQL starts in `repositories/`, while domain decisions live in `services/`; authentication is the first extracted boundary.
 5. `cookie_manager.py` starts one `XianyuAutoAsync.XianyuLive` task per enabled account and exposes an awaited shutdown path.
-6. `ai_reply_engine.py` assembles product-scoped context, calls the selected provider, audits rules, and optionally regenerates once.
+6. `ai_reply_engine.py` assembles product-scoped context plus account/chat support state, calls the selected provider, audits rules, and optionally regenerates once; `support_handoff.py` owns bounded diagnosis state and human-task fallback.
 7. `frontend/` lazy-loads business pages and dashboard charts, exposes domain API/type modules through compatibility barrels, and builds React assets into `static/`; FastAPI serves the SPA and `/static/*`. The main sidebar and public authentication/legal views share `BrandLockup`, while Vite defines `__APP_VERSION__` from `frontend/package.json` for build-time version labels.
 
 The deployment model is intentionally one process, one Uvicorn worker, one asyncio event loop, and SQLite. It does not claim horizontal multi-worker support.
+
+## 月内固定分段结算
+
+`settlement_api.py` 沿用原登录身份安装20条结算操作：旧17条历史、配置与收款接口保留，新增 `/monthly/workspace`、`/monthly/preview`、`/monthly/confirm`。`services/settlement.py` 负责原营收口径、排除、独立分档和账本；`services/settlement_monthly.py` 增加月内固定1/8/15/22/29日起点、月底截止、月累计基准和核对确认语义。
+
+迁移1501的六张结算表继续保存规则、配置、账单及收款；1601只追加 `settlement_monthly_previews` 与 `settlement_monthly_entries`、索引和基准作废保护。monthly日期对象的期末包含最后一天，底层 `bill.period_end` 仍为右开，不改变旧字段含义。月初基准0，其他期只自动读取紧邻已确认期的累计；月中首次缺基准时显式补录，不能默认为0。保留实际合作起点，旧账边界无法衔接或存在账期缺口时停止确认，不丢尾段。
+
+核对阶段持久保存不透明令牌及输入、来源、基准和服务器结果指纹，不创建正式账单。确认在一个 `BEGIN IMMEDIATE` 事务中重新校验并写入正式账单、月累计记录和令牌消费记录；变化或幂等键冲突返回明确拒绝，不静默改金额。历史GET/list附加冻结的 `bill.monthly.id` 等依据。下游已确认期依赖前期基准时不能作废前期；新月基准独立，不引用上月月底。
+
+各账号先扣无关净收入和本期擦亮差额，再用整数分和万分比独立分档，最后按合作人汇总。收款仍在单事务中复核用户归属、合作人、确认状态和未收余额；它是人工登记，不调用资金渠道。前端确认与收款POST前，把原请求和幂等键写入按用户隔离的 `sessionStorage`，用于同一标签页会话的刷新恢复；全款余额归零仍保留恢复入口，不承诺关闭标签页或换设备后的自动恢复。
+
+具体用法见[结算说明](settlement-center.md)，端点字段见[API契约](settlement-api-contract.md)，发布、旧镜像兼容和回退边界见[运维手册](operator-runbook.md)。
 
 ## Authentication And Account Identity
 
@@ -30,13 +44,15 @@ Password recovery is progressive. `POST /api/auth/password-reset/verify-code` co
 
 `auth_email_service.py` is the only authentication-mail path. It sends through the configured SMTP server and has no third-party fallback. SMTP authorization codes are encrypted by `SystemSecretCipher`; the same independent system secret derives purpose-separated HMAC keys. SMTP verification first saves the configuration as unverified and sends a six-digit code to the support mailbox. Confirmation binds that code to the current fingerprint; changing any SMTP field invalidates verification, consumes pending SMTP challenges, and closes registration. Authentication-code delivery uses the same public response and SMTP path for eligible and decoy targets so account existence is not exposed.
 
-`schema_migrations` records ordered migrations. A pending migration backs up the SQLite database plus the AI-provider, Xianyu-account, and system-secret local keys before starting one transaction. The compatibility upgrader keeps database version `1.6` idempotent while ordered migrations add the registration security schema, normalized identity indexes, order-analysis indexes, persisted official-browser identity, product delivery bindings in `2026081302`, seller auto-rating in `2026081601`, the delivery center in `2026082401`, and account L3 browser-memory flags in `2026082502`. A case-insensitive identity conflict aborts migration instead of merging users. Xianyu login passwords use an account-specific Fernet key that is separate from the AI provider and system-secret keys; account detail and status APIs never return the plaintext or ciphertext.
+`schema_migrations` records ordered migrations. A pending migration backs up the SQLite database plus the AI-provider, Xianyu-account, and system-secret local keys before starting one transaction. The compatibility upgrader keeps database version `1.6` idempotent while ordered migrations add the registration security schema, normalized identity indexes, order-analysis indexes, persisted official-browser identity, product delivery bindings in `2026081302`, seller auto-rating in `2026081601`, the delivery center in `2026082401`, account L3 browser-memory flags in `2026082502`, and AI support state in `2026091301`/`2026091302`. A case-insensitive identity conflict aborts migration instead of merging users. Xianyu login passwords use an account-specific Fernet key that is separate from the AI provider and system-secret keys; account detail and status APIs never return the plaintext or ciphertext.
 
 Xianyu accounts live in `cookies`. `cookies.xianyu_unb` stores the stable Xianyu identity extracted from the Cookie and is unique within a backend user. Re-login and Cookie updates use `(user_id, xianyu_unb)` to update the existing row instead of replacing its primary key. This preserves account-scoped AI settings, rules, knowledge, products, orders, and delivery data. Deleting an account remains destructive and is not a session-refresh mechanism.
 
 The packaged native helper has been removed. The UI recommends the independent web-QR path and offers server-side headed Playwright Chromium as a local/formal-domain fallback; remote devices can use the browser extension. The extension submits signed login state directly to `/api/client-browser/import`, and Cookie, Token, password, OTP, and verification content still do not pass through the frontend.
 
 `client_browser_login.py` owns the five-minute device/session/challenge protocol. Migration `2026080101` adds `client_browser_devices.client_type`; after the native-helper removal only `extension` devices can register, and historic `native_helper` rows stay readable without any login or renewal capability. A login reaches success only after the server validates a real message Token and `unb`, persists the account, and the frontend confirms the account list. The extension then closes only its own official tab. Temporary probe or persistence failures release the import for a fresh challenge instead of turning into a human-verification state.
+
+Manual protocol-v2 extension pairing is owner-bound and kept only in the single Uvicorn process. `waiting` and `validating` are active states. A platform response of `human_verification_required` moves the record to the non-terminal `verification_required` state without clearing its token digest or consuming the pairing. Extension `1.2.4` keeps the pairing bundle only in `chrome.storage.session`, opens or focuses `https://www.goofish.com/im`, and retries the same pairing after relevant tab, Cookie, or bounded alarm events. A successful import consumes the pairing; expiry, identity mismatch, invalid Cookie shape, illegal access, and other terminal validation failures remain fail-closed.
 
 `utils/qr_login.py` owns the independent API QR path and renders the official `codeContent` locally; ordinary QR generation and scanning do not launch a browser. Secondary interactive verification is handed to the server-side local Chrome window when the UI exposes it, or to the extension. `utils/xianyu_official_login.py`, `utils/qr_verification_browser.py`, and `utils/browser_interaction.py` power that server-browser path. Backend access requires a valid console session; unfamiliar network sources are logged for observation rather than used as a Host-based rejection rule. The UI exposes the path only for loopback and the formal domain. These flows launch Playwright's bundled Chromium by default (`XIANYU_BROWSER_CHANNEL` selects an installed system browser instead), do not override its User-Agent or disable web security, and still require a real message `accessToken`, expected-`unb` matching, Cookie persistence, and listener replacement before success.
 
@@ -65,6 +81,22 @@ Each reply is built in this order:
 Production replies read only `published_json` from the current product knowledge profile. The training lab reads `draft_json` first, then falls back to the published version. Rules belonging to other products and disabled rules are reported but not injected.
 
 After generation, the engine audits every applied rule. If any rule is marked violated, it asks the same configured provider to regenerate once with the violations made explicit, then audits again. The response metadata includes applied, excluded, and disabled rules, audit results, conflicts, and whether regeneration occurred. Contradictory rules still require human correction.
+
+### AI Support State And Diagnosis
+
+The 2026-09-14 maintenance candidate adds migration `2026091401` and `services/ai_conversation_state.py`. `ai_conversation_sessions` and `ai_conversation_facts` are keyed by `(cookie_id, chat_id, buyer_id, item_id)` and track an account subject separately from the merchant account. `ai_conversations.event_id` deduplicates a platform event; `reply_to_id` is the platform inbound event ID, not a database row ID. Historical row references use explicit `metadata_json.reply_to_record_id`. Generation checks run again under the write lock so an older model result cannot overwrite a later buyer message. These additions do not drop existing support or conversation rows.
+
+The dispatcher records the inbound event before debounce or keyword/FAQ selection when the explicit account allow-list and `AI_REPLY_CONVERSATION_QUALITY_MODE=on` are enabled. Conversation continuity is independent of order selection; typed order facts still require the same merchant, buyer and product. The actual sent reply records its recipient, inbound event and knowledge-version metadata. Pending, failed or ambiguous transport outcomes are not promoted to successful delivery. A missing or empty allow-list disables the new path. Shadow generation may read context but does not write formal conversation state or send its candidate.
+
+The configured model produces a customer reply and sourced structured updates in one call. Buyer statements cite the current inbound event and an exact quote; contextual short answers must match an unexpired delivered question. Invite rewards, actual credited balance and periodic quota are separate dimensions. A question, a negated number, or an unqualified “I have quota” cannot become a confirmed credited balance. Subject changes discard old-subject diagnostic evidence; asking permission to change accounts does not itself change the subject. A location detour preserves an unanswered typed question, allowing the following “0” or “yes” to answer the original question.
+
+Image updates carry the image index, page, visible content, limitations and page-appropriate typed facts. Merely reporting an image count does not establish a visual diagnosis. These observations remain model observations, never platform-confirmed payment, invitation acceptance or credit arrival. Process-completion statements and observed evidence are included in the next prompt; repeating an unresolved issue does not reset completed diagnostic steps. Existing image-source validation and no-image fallback remain in force. Real image understanding is an independent acceptance gate, not implied by this persistence contract.
+
+`services/ai_conversation_reply.py` scopes reply candidates and lets the model compose contextual or compound answers. The quality path does not inject the legacy transaction-stage playbook: absence of a local order cannot imply that the buyer has not purchased or completed the process. Unrelated order summaries are omitted for generic product questions. `support_handoff.py` retains explicit action/human requests and necessary owned-order disambiguation; a short quota amount or an attached order card is not, by itself, a request to look up an order. AI performs no refund or resend action.
+
+Migration `2026091402` adds the ordinary-reply feedback workflow in `services/ai_reply_feedback.py`, installed by `ai_reply_feedback_api.py` on the existing AI router. Migration `2026091403` reruns the idempotent state/feedback installers for development databases that recorded an earlier `1402` before pending-generation and conflict-confirmation columns were added. Confirmed automatic replies can create reviewed examples or correction candidates. Candidates remain private until a draft-bound manual evaluation, explicit review and versioned publication; modifying a draft invalidates earlier evaluation evidence. Knowledge version comes from reply-time metadata, with unknown represented as unknown/zero rather than the latest profile version. Read, edit, publish and rollback access checks include current account ownership. Rollback restores knowledge content and preserves live hit counts. The UI is mounted in Keywords through `ReplyFeedbackReview`; it does not imply that the candidate is already deployed or that real customer learning has been validated.
+
+Implementation tests, synthetic real-entry replay, real-model semantic evaluation and production gray release are separate evidence layers. See `ai-quality-evaluation.md`, `handoff.md`, and `outputs/ai-conversation-quality-20260914/` for dated results and remaining gates.
 
 ## Product Knowledge Lifecycle
 
@@ -122,7 +154,7 @@ Administrator settings are split into global basic, AI, and SMTP sections. Ordin
 
 仪表盘首先调用一个汇总接口。个人仪表盘对所有角色（含管理员）都只读取通过自己 `user_id` 所有者 `cookies` 关联出的数据，接口报告 `scope: "user"`。站级视图与之分离：`GET /api/dashboard/global-summary` 对任何登录用户返回 `scope: "site"` 的全站经营合计（只含站级总数，绝不下发分用户明细）；`GET /api/admin/dashboard/agents`（分代理明细）与 `GET /api/admin/accounts/overview`（账号总览与归属）为管理员独享。管理员权限另覆盖注册、用户和系统管理。响应包含计数、当前与上一周期分析、商品名称和显式 `trend_granularity`：单日范围携带稀疏的东八区 `hourly_stats`，多日范围使用 `daily_stats`。订单明细在汇总渲染后再加载，Recharts 依旧位于独立懒加载 chunk。分析查询使用时间边界而不是对 `created_at` 包裹 `DATE()`，以便 SQLite 使用迁移索引。
 
-仪表盘默认范围为 `today`，表面是深色驾驶舱 hero，下面接浅色分析面板。Hero 显示核心营收、环比徽章（上一周期为零时保持中性）、营收/订单趋势和次级计数。今日绘图序列只保留到东八区当前小时，洞察序列排除未结束小时；跨日范围结束于今天时，洞察同样排除未结束日期，数据不足则显示 `--`。历史单日仍补齐 24 小时，多日按日补零。文档可见且网络在线时，客户端执行有界的 15 秒后台刷新；刷新失败保留最后一次成功汇总并显示延迟状态。`NumberFlow` 负责数字变化动画并遵守 reduced-motion 偏好。`frontend/components/ui/dashboardParts.tsx` 保存 `Dashboard.tsx`、`DashboardCharts.tsx` 和 `BusinessInsights.tsx` 共用的面板、标题、提示、横向占比条、HTML 排行、订单状态语义色、未命名商品兜底和金额/计数格式化器。
+仪表盘默认范围为 `today`；日期控制、营收、四项指标、趋势和洞察构成一个 `overview` 模块。旧 `daily_trend` 仅为布局 API 兼容 ID，不单独渲染或列入编辑器；加载时兼容旧显示选择且不自动写回，用户保存时规范为整体模块。其余分析区按云端 cards 数组排布，隐藏整块概览仍保留卡片外的编辑入口。布局使用当前用户的 `user_settings.dashboard_layout_v1`；后端保留输入顺序，校验后追加缺少的模块。管理员库存由独立只读 HMAC 桥接读取兑换中心，不使用本地 cards。完整模块、权限、缓存和并发边界见[仪表盘契约](dashboard.md)。概览显示核心营收、环比徽章（上一周期为零时保持中性）和次级计数。今日绘图序列只保留到东八区当前小时，洞察序列排除未结束小时；跨日范围结束于今天时，洞察同样排除未结束日期，数据不足则显示 `--`。历史单日仍补齐 24 小时，多日按日补零。文档可见且网络在线时，客户端执行有界的 15 秒后台刷新；刷新失败保留最后一次成功汇总并显示延迟状态。`NumberFlow` 负责数字变化动画并遵守 reduced-motion 偏好。`frontend/components/ui/dashboardParts.tsx` 保存 `Dashboard.tsx`、`DashboardCharts.tsx` 和 `BusinessInsights.tsx` 共用的面板、标题、提示、横向占比条、HTML 排行、订单状态语义色、未命名商品兜底和金额/计数格式化器。
 
 ## Data Model
 
@@ -159,7 +191,7 @@ Core tables:
 - AI training: `/ai-reply-lab/*`, `/ai-training-rules/*`.
 - Product knowledge: `/ai-item-knowledge/{cookie_id}/{item_id}/*`.
 - Replies and inventory: `/keywords*`, `/default-replies*`, `/cards*`, `/cards/{id}/stock/import`, `/cards/{id}/api/validate`, `/delivery-rules*`, `/items*`, `/item-reply*`, item delivery mode routes (`PUT /items/{cookie_id}/{item_id}/delivery-mode`, `POST /items/delivery-modes/batch`), item delivery bindings, `/fulfillment-records`, and the item-level invitation switch.
-- Orders and analytics: role-aware `GET /api/dashboard/summary`, site-total `GET /api/dashboard/global-summary`, admin-only `GET /api/admin/dashboard/agents` and `GET /api/admin/accounts/overview`, structured `POST /api/orders/sync`, `/api/orders*`, order timing and buyer behavior, `/analytics/items/performance`, `/analytics/items/traffic`, and account-scoped metric status/manual canaries.
+- Orders and analytics: user-owned `GET/PUT /api/dashboard/layout`, admin-only `GET /api/dashboard/inventory`, role-aware `GET /api/dashboard/summary`, site-total `GET /api/dashboard/global-summary`, admin-only `GET /api/admin/dashboard/agents` and `GET /api/admin/accounts/overview`, structured `POST /api/orders/sync`, `/api/orders*`, order timing and buyer behavior, `/analytics/items/performance`, `/analytics/items/traffic`, and account-scoped metric status/manual canaries.
 - Seller auto-rating: account-owned `PUT /cookies/{cid}/auto-rate`; task execution is internal to the single scheduler.
 
 ## Auto Delivery And Seller Auto-Rate Boundary

@@ -79,6 +79,12 @@ textarea:focus {
   color: #166534;
 }
 
+.status.warning {
+  background: #fffbea;
+  border-color: #f3d968;
+  color: #7a5600;
+}
+
 .status.error {
   background: #fff1f1;
   border-color: #f1b7b7;

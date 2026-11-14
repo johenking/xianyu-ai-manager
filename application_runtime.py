@@ -13,7 +13,9 @@ import cookie_manager as cookie_manager_module
 from config import COOKIES_LIST
 from db_manager import db_manager
 from session_registry import initialize_session_registry
+from item_metric_collector_xianyu import collect as collect_item_metrics
 from item_metric_scheduler import item_metric_scheduler
+from item_metric_service import register_item_metric_collector
 from invite_bridge_poller import invite_bridge_poller
 from auto_rate_service import auto_rate_scheduler
 from account_session_refresh import (
@@ -118,14 +120,20 @@ async def start_runtime() -> cookie_manager_module.CookieManager:
     if env_cookie and "default" not in manager.cookies:
         await manager._add_cookie_async("default", env_cookie)
 
+    # 必须先于 scheduler.start()：调度器启动时会检查适配器是否已注册。
+    register_item_metric_collector(collect_item_metrics)
     await item_metric_scheduler.start()
     await invite_bridge_poller.start()
     await auto_rate_scheduler.start()
+    from services.ai_reply_recovery_runtime import runtime_for
+    await runtime_for(db_manager).start()
     logger.info(f"运行时启动完成，账号监听任务: {len(manager.tasks)}")
     return manager
 
 
 async def stop_runtime() -> None:
+    from services.ai_reply_recovery_runtime import runtime_for
+    await runtime_for(db_manager).stop()
     await auto_rate_scheduler.stop()
     await item_metric_scheduler.stop()
     await invite_bridge_poller.stop()

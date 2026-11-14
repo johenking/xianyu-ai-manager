@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Item, AccountDetail, Card } from '../types';
 import {
   getItems,
@@ -44,6 +44,10 @@ const ItemList: React.FC = () => {
   const [items, setItems] = useState<Item[]>([]);
   const [accounts, setAccounts] = useState<AccountDetail[]>([]);
   const [selectedAccount, setSelectedAccount] = useState<string>('');
+  const selectedAccountRef = useRef('');
+  const itemRequestRef = useRef(0);
+  const accountRequestRef = useRef(0);
+  const mountedRef = useRef(true);
   const [loading, setLoading] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -58,7 +62,13 @@ const ItemList: React.FC = () => {
   const [knowledgeFilter, setKnowledgeFilter] = useState<KnowledgeFilter>('all');
 
   useEffect(() => {
+    mountedRef.current = true;
     loadData();
+    return () => {
+      mountedRef.current = false;
+      itemRequestRef.current += 1;
+      accountRequestRef.current += 1;
+    };
   }, []);
 
   useEffect(() => {
@@ -74,42 +84,57 @@ const ItemList: React.FC = () => {
   }, [menuOpen]);
 
   const loadItemsForAccount = async (accountId: string) => {
-    if (!accountId) {
-      setItems([]);
-      return;
+    if (!mountedRef.current || accountId !== selectedAccountRef.current) return;
+    const request = ++itemRequestRef.current;
+    const isCurrent = () => mountedRef.current && request === itemRequestRef.current
+      && accountId === selectedAccountRef.current;
+    setLoading(true);
+    try {
+      const itemList = !accountId ? [] : accountId === ALL_ACCOUNTS_VALUE
+        ? await getItems()
+        : await getItemsByCookie(accountId);
+      // 只接受当前账号的最新请求，防止旧的空列表覆盖新账号的商品。
+      if (isCurrent()) setItems(itemList);
+    } catch (error) {
+      if (isCurrent()) throw error;
+    } finally {
+      if (isCurrent()) setLoading(false);
     }
-    const itemList = accountId === ALL_ACCOUNTS_VALUE
-      ? await getItems()
-      : await getItemsByCookie(accountId);
-    setItems(itemList);
   };
 
   const loadData = async () => {
+    const request = ++accountRequestRef.current;
+    let expectedAccount = selectedAccountRef.current;
     setLoading(true);
     try {
       const [accountList, cardList] = await Promise.all([getAccountDetails(), getCards()]);
+      if (!mountedRef.current || request !== accountRequestRef.current) return;
       setAccounts(accountList);
       setCards(cardList);
       const selectionStillValid =
-        selectedAccount === ALL_ACCOUNTS_VALUE ||
-        accountList.some((account) => account.id === selectedAccount);
+        selectedAccountRef.current === ALL_ACCOUNTS_VALUE ||
+        accountList.some((account) => account.id === selectedAccountRef.current);
       const nextSelectedAccount = selectionStillValid
-        ? selectedAccount
+        ? selectedAccountRef.current
         : (accountList[0]?.id || '');
+      selectedAccountRef.current = nextSelectedAccount;
+      expectedAccount = nextSelectedAccount;
       setSelectedAccount(nextSelectedAccount);
       await loadItemsForAccount(nextSelectedAccount);
     } catch (error) {
+      if (!mountedRef.current || request !== accountRequestRef.current
+        || selectedAccountRef.current !== expectedAccount) return;
       const message = error instanceof Error ? error.message : '加载商品数据失败';
       setStatusText(message);
       pushToast('error', message);
-    } finally {
       setLoading(false);
     }
   };
 
   const handleAccountChange = async (accountId: string) => {
+    selectedAccountRef.current = accountId;
     setSelectedAccount(accountId);
-    setLoading(true);
+    setItems([]);
     setStatusText('');
     try {
       await loadItemsForAccount(accountId);
@@ -117,8 +142,6 @@ const ItemList: React.FC = () => {
       const message = error instanceof Error ? error.message : '加载商品数据失败';
       setStatusText(message);
       pushToast('error', message);
-    } finally {
-      setLoading(false);
     }
   };
 
@@ -135,12 +158,15 @@ const ItemList: React.FC = () => {
       if (result?.success === false) {
         throw new Error(result.message || '同步商品失败');
       }
+      if (!mountedRef.current || selectedAccountRef.current !== selectedAccount) return;
       await loadItemsForAccount(selectedAccount);
+      if (!mountedRef.current || selectedAccountRef.current !== selectedAccount) return;
       setLastSyncAt(Date.now());
       const message = result?.message || '商品同步完成';
       setStatusText(message);
       pushToast('success', message);
     } catch (error) {
+      if (!mountedRef.current || selectedAccountRef.current !== selectedAccount) return;
       const message = error instanceof Error ? error.message : '同步商品失败';
       setStatusText(message);
       pushToast('error', message);
@@ -171,7 +197,7 @@ const ItemList: React.FC = () => {
         }
       }
       try {
-        await loadItemsForAccount(selectedAccount);
+        await loadItemsForAccount(selectedAccountRef.current);
       } catch {
         // 列表刷新失败不掩盖同步汇总，可再用「仅刷新本地列表」重试
       }

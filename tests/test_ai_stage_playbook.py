@@ -273,14 +273,10 @@ class TrustedContextTests(StagePlaybookTestBase):
                     )
                 )
         model.assert_not_called()
-        self.assertEqual(
-            replies,
-            [
-                AIReplyEngine.AMBIGUOUS_CLARIFY_REPLY,
-                AIReplyEngine.AMBIGUOUS_CLARIFY_REPLY,
-                AIReplyEngine.AMBIGUOUS_ESCALATE_REPLY,
-            ],
-        )
+        self.assertTrue(replies[0].startswith(AIReplyEngine.AMBIGUOUS_CLARIFY_REPLY))
+        self.assertTrue(replies[1].startswith(AIReplyEngine.AMBIGUOUS_CLARIFY_REPLY))
+        self.assertIn('尾号', replies[0])
+        self.assertEqual(replies[2], AIReplyEngine.AMBIGUOUS_ESCALATE_REPLY)
 
     def test_ambiguous_clarify_count_ignores_old_records(self):
         with self.db.lock:
@@ -298,6 +294,42 @@ class TrustedContextTests(StagePlaybookTestBase):
         self.assertEqual(
             self.engine._ambiguous_clarify_count("chat-1", "account-1", "item-1"), 0
         )
+
+    def test_non_order_question_bypasses_multiple_order_clarification(self):
+        self._insert_order("order-a", "pending_ship")
+        self._insert_order("order-b", "shipped")
+        with patch.object(self.engine, "order_aware_enabled", return_value=True), \
+                patch.object(self.engine, "_call_configured_model", return_value="这个商品还有库存") as model:
+            reply = self.engine.generate_reply(
+                "这个还有吗", {"title": "t", "price": "99", "desc": "d"},
+                "chat-1", "account-1", "buyer-1", "item-1", skip_wait=True,
+            )
+        self.assertEqual(reply, "这个商品还有库存")
+        model.assert_called_once()
+
+    def test_candidate_selection_reaches_exact_order_context(self):
+        self._insert_order("order-a", "pending_ship")
+        self._insert_order("order-b", "shipped")
+        captured = {}
+
+        def fake_model(cookie_id, settings, messages, max_tokens, temperature):
+            captured["system"] = messages[0]["content"]
+            return "已查到，这笔订单正在处理中"
+
+        with patch.object(self.engine, "order_aware_enabled", return_value=True), \
+                patch.object(self.engine, "_call_configured_model", side_effect=fake_model) as model:
+            first = self.engine.generate_reply(
+                "发货了吗", {"title": "t", "price": "99", "desc": "d"},
+                "chat-1", "account-1", "buyer-1", "item-1", skip_wait=True,
+            )
+            second = self.engine.generate_reply(
+                "1", {"title": "t", "price": "99", "desc": "d"},
+                "chat-1", "account-1", "buyer-1", "item-1", skip_wait=True,
+            )
+        self.assertIn("尾号", first)
+        self.assertEqual(second, "已查到，这笔订单正在处理中")
+        self.assertIn("已付款待发货", captured["system"])
+        model.assert_called_once()
 
     def test_ambiguous_assistant_replies_stay_in_trusted_context(self):
         self.engine.save_conversation(

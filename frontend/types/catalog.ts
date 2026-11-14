@@ -212,6 +212,30 @@ export interface DashboardSummary {
   item_names: Record<string, string>;
 }
 
+export type DashboardCardId =
+  | 'overview'
+  | 'daily_trend'
+  | 'timing'
+  | 'product_performance'
+  | 'action_queue'
+  | 'orders'
+  | 'site_overview'
+  | 'buyer_behavior'
+  | 'account_contribution'
+  | 'item_traffic';
+
+export interface DashboardLayout {
+  version: 1;
+  cards: Array<{ id: DashboardCardId; visible: boolean }>;
+}
+
+export interface DashboardInventory {
+  available: number | null;
+  checked_at: string | null;
+  state: 'ready' | 'stale' | 'not_configured' | 'error';
+  source: 'invite_fulfillment';
+}
+
 export interface SiteTotals {
   total_orders: number;
   total_amount: number;
@@ -295,6 +319,8 @@ export interface TrafficAnalytics {
   hourly: Array<{ hour: number; order_count: number; amount: number }>;
   // weekday 为 strftime('%w') 字符串，'0'=周日 ... '6'=周六
   weekday: Array<{ weekday: string; order_count: number; amount: number }>;
+  // 按东八区自然日聚合；缺口由前端补齐为完整的七日序列。
+  daily?: Array<{ date: string; weekday: string; order_count: number; amount: number }>;
   sufficient_data: boolean;
   data_requirement: { minimum_orders: number; minimum_time_coverage: number };
   insufficient_reason: string;
@@ -349,7 +375,8 @@ export interface ItemTrafficAnalytics {
   distinct_days: number;
   reset_count: number;
   totals: {
-    exposure_delta: number;
+    // 曝光只在闲鱼 App 内可见，PC 详情页适配器取不到，后端恒回 null。
+    exposure_delta?: number | null;
     view_delta: number;
     want_delta: number;
   };
@@ -362,7 +389,7 @@ export interface ItemTrafficAnalytics {
     average_duration_hours: number;
     minimum_duration_hours: number;
     maximum_duration_hours: number;
-    exposure_delta: number;
+    exposure_delta?: number | null;
     view_delta: number;
     want_delta: number;
   }>;
@@ -374,7 +401,7 @@ export interface ItemTrafficAnalytics {
     crosses_midnight: boolean;
     window_count: number;
     average_duration_hours: number;
-    exposure_delta: number;
+    exposure_delta?: number | null;
     view_delta: number;
     want_delta: number;
   }>;
@@ -383,7 +410,7 @@ export interface ItemTrafficAnalytics {
     item_id: string;
     snapshot_count: number;
     observation_window_count: number;
-    exposure_delta: number;
+    exposure_delta?: number | null;
     view_delta: number;
     want_delta: number;
   }>;

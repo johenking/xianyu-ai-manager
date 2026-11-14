@@ -15,6 +15,7 @@ export default defineConfig({
     host: '0.0.0.0',
     proxy: {
       // 代理API请求到后端
+      '/support': { target: 'http://localhost:8091', changeOrigin: true },
       '/api': {
         target: 'http://localhost:8091',
         changeOrigin: true,

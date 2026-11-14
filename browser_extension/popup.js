@@ -1,9 +1,5 @@
 import {
-  buildImportPayload,
-  collectAllowedCookies,
-  formatConsoleError,
   parsePairingBundle,
-  selectCookieStore,
 } from './lib.mjs';
 
 const pairingInput = document.querySelector('#pairing');
@@ -21,11 +17,10 @@ async function activeTab() {
   return tabs[0] || null;
 }
 
-async function cookiesForImport(tab) {
-  const stores = await chrome.cookies.getAllCookieStores();
-  const store = selectCookieStore(stores, tab?.id);
-  if (!store) throw new Error('未找到可用的 Cookie Store');
-  return collectAllowedCookies(store.id, (details) => chrome.cookies.getAll(details));
+async function extensionRequest(message) {
+  const response = await chrome.runtime.sendMessage(message);
+  if (!response?.ok) throw new Error(response?.error || '扩展后台处理失败');
+  return response.data || {};
 }
 
 async function importCookies() {
@@ -34,32 +29,20 @@ async function importCookies() {
   try {
     const pairing = parsePairingBundle(pairingInput.value);
     const tab = await activeTab();
-    const cookies = await cookiesForImport(tab);
-    const payload = buildImportPayload(pairing, cookies, navigator.userAgent);
-    if (!payload.cookies.some((cookie) => cookie.name === 'unb')) {
-      throw new Error('未检测到闲鱼登录态。请先在 Chrome 登录闲鱼，然后再导入；不必保持闲鱼为当前标签页。');
-    }
-
-    let response;
-    let result = {};
-    for (let attempt = 0; attempt < 3; attempt += 1) {
-      response = await fetch(pairing.importUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      result = await response.json().catch(() => ({}));
-      const retryable = response.status === 503
-        || result?.detail?.code === 'session_probe_retryable';
-      if (!retryable) break;
-      setStatus(`平台检查暂时失败，正在重试（${attempt + 1}/3）…`);
-      await new Promise((resolve) => setTimeout(resolve, 800 * (attempt + 1)));
-    }
-    if (!response.ok || !result.success) {
-      throw new Error(formatConsoleError(result, response.status));
-    }
+    if (!tab?.id) throw new Error('未找到当前浏览器标签页');
+    const result = await extensionRequest({
+      type: 'XMC_MANUAL_IMPORT_START',
+      pairing,
+      tabId: tab.id,
+    });
     pairingInput.value = '';
-    setStatus(`导入成功，已验证 ${payload.cookies.length} 个 Cookie 字段。`, 'success');
+    if (result.state === 'success') {
+      setStatus(result.message || '导入成功。', 'success');
+    } else if (result.state === 'verification_required') {
+      setStatus(result.message || '请在闲鱼官方消息页完成验证，扩展会自动继续。', 'warning');
+    } else {
+      setStatus(result.message || '平台连接暂时异常，扩展会自动重试。', 'warning');
+    }
   } catch (error) {
     setStatus(error instanceof Error ? error.message : '导入失败，请重试', 'error');
   } finally {
@@ -69,5 +52,13 @@ async function importCookies() {
 
 importButton.addEventListener('click', importCookies);
 openButton.addEventListener('click', () => {
-  chrome.tabs.create({ url: 'https://www.goofish.com/' });
+  chrome.tabs.create({ url: 'https://www.goofish.com/im' });
 });
+
+extensionRequest({ type: 'XMC_MANUAL_IMPORT_STATUS' }).then((status) => {
+  if (status.state === 'verification_required' || status.state === 'retryable_error') {
+    setStatus(status.message || '扩展正在等待官方验证完成。', 'warning');
+  } else if (status.state === 'expired') {
+    setStatus(status.message || '配对已过期，请重新创建。', 'error');
+  }
+}).catch(() => undefined);

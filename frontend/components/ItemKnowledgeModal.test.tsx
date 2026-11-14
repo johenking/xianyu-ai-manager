@@ -133,11 +133,11 @@ describe('ItemKnowledgeModal overview workflow', () => {
     fireEvent.click(screen.getByRole('button', { name: '导入为当前商品草稿' }));
 
     await waitFor(() => expect(importAIItemKnowledge).toHaveBeenCalledWith(
-      'account-1', 'item-a', { cookie_id: 'account-2', item_id: 'item-c' },
+      'account-1', 'item-a', { cookie_id: 'account-2', item_id: 'item-c' }, { publish: false },
     ));
-    // 弹窗关闭，主区草稿换成导入内容并给出提示
+    // 弹窗关闭，主区草稿换成导入内容，提示直接用后端响应的 message
     expect(await screen.findByDisplayValue('搬来的概览')).toBeTruthy();
-    expect(screen.getByText('已导入档案为当前草稿，确认内容后再发布')).toBeTruthy();
+    expect(screen.getByText('已导入为当前商品草稿，确认无误后再发布')).toBeTruthy();
     expect(screen.queryByRole('tab', { name: /从其他商品导入/ })).toBeNull();
   });
 });

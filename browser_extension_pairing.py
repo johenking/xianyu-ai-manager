@@ -256,7 +256,10 @@ class BrowserExtensionPairingManager:
                     error_code="pairing_in_progress",
                     http_status=409,
                 )
-            if record.consumed_at is not None or record.status not in {"waiting"}:
+            if record.consumed_at is not None or record.status not in {
+                "waiting",
+                "verification_required",
+            }:
                 raise PairingError("配对已使用", error_code="pairing_already_used", http_status=409)
 
             supplied_digest = _digest_code(pairing_code)
@@ -270,6 +273,7 @@ class BrowserExtensionPairingManager:
 
             record.status = "validating"
             record.message = "正在验证闲鱼登录状态"
+            record.error_code = ""
             return record
 
     def restore_waiting(self, pairing_id: str) -> dict[str, Any]:
@@ -283,6 +287,27 @@ class BrowserExtensionPairingManager:
             record.status = "waiting"
             record.message = "等待 Chrome 扩展导入"
             record.error_code = ""
+            return self._safe_status(record)
+
+    def require_verification(
+        self,
+        pairing_id: str,
+        *,
+        message: str,
+        error_code: str = "human_verification_required",
+    ) -> dict[str, Any]:
+        """Keep a validated pairing reusable while the official page needs a human step."""
+        with self._lock:
+            record = self._get_locked(pairing_id)
+            self._expire_locked(record)
+            if record.status == "expired":
+                raise PairingError("配对已过期", error_code="pairing_expired", http_status=410)
+            if record.status != "validating" or record.consumed_at is not None:
+                raise PairingError("配对状态无效", error_code="pairing_state_invalid", http_status=409)
+            record.status = "verification_required"
+            record.message = str(message or "请在闲鱼官方消息页完成人工验证")[:200]
+            record.error_code = str(error_code or "human_verification_required")[:80]
+            record.ended_by = ""
             return self._safe_status(record)
 
     def mark_validating(self, pairing_id: str) -> dict[str, Any]:
@@ -329,7 +354,12 @@ class BrowserExtensionPairingManager:
         return record
 
     def _expire_locked(self, record: PairingRecord) -> None:
-        if record.status in {"waiting", "received", "validating"} and record.expires_at <= time.time():
+        if record.status in {
+            "waiting",
+            "received",
+            "validating",
+            "verification_required",
+        } and record.expires_at <= time.time():
             record.status = "expired"
             record.message = "配对已过期"
             record.error_code = "pairing_expired"

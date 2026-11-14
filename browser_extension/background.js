@@ -1,24 +1,33 @@
 import {
-  CONSOLE_ORIGIN,
-  buildClientImportPayload,
+    CONSOLE_ORIGIN,
+    buildImportPayload,
+    buildClientImportPayload,
   browserFamilyFromUserAgent,
   bytesToBase64Url,
   canonicalJson,
-  collectAllowedCookies,
-  cookieFingerprint,
-  isAllowedHost,
-  isConsolePageUrl,
-  selectCookieStore,
+    collectAllowedCookies,
+    formatConsoleError,
+    cookieFingerprint,
+    isHumanVerificationResponse,
+    isAllowedHost,
+    isConsolePageUrl,
+    isRetryableConsoleResponse,
+    selectCookieStore,
 } from './lib.mjs';
 
 const DB_NAME = 'xmc-client-device-v1';
 const STORE_NAME = 'device';
 const DEVICE_KEY = 'primary';
 const LOGIN_URL = 'https://www.goofish.com/login';
+const MESSAGE_URL = 'https://www.goofish.com/im';
 const SESSION_KEY = 'clientLoginSessions';
 const RENEWAL_KEY = 'clientRenewalSessions';
+const MANUAL_IMPORT_KEY = 'manualImportSession';
+const MANUAL_IMPORT_ALARM = 'manual-import-retry';
 const BRIDGE_PROTOCOL_VERSION = 1;
 const importDebounce = new Map();
+let manualImportDebounce = null;
+let manualImportFlight = null;
 
 const decodeB64url = (value) => {
   const normalized = String(value || '').replace(/-/g, '+').replace(/_/g, '/');
@@ -99,7 +108,30 @@ async function saveRenewalMap(tasks) {
 }
 
 async function saveSessionMap(sessions) {
-  await chrome.storage.session.set({ [SESSION_KEY]: sessions });
+    await chrome.storage.session.set({ [SESSION_KEY]: sessions });
+}
+
+async function manualImportSession() {
+  const stored = await chrome.storage.session.get(MANUAL_IMPORT_KEY);
+  return stored[MANUAL_IMPORT_KEY] || null;
+}
+
+async function saveManualImportSession(session) {
+  await chrome.storage.session.set({ [MANUAL_IMPORT_KEY]: session });
+}
+
+async function clearManualImportSession() {
+  await chrome.storage.session.remove(MANUAL_IMPORT_KEY);
+  await chrome.alarms.clear(MANUAL_IMPORT_ALARM);
+}
+
+function publicManualImportStatus(session) {
+  if (!session) return { state: 'idle', message: '' };
+  return {
+    state: session.state || 'waiting',
+    message: session.message || '',
+    expiresAt: session.expiresAt,
+  };
 }
 
 async function cookieStoreForTab(tabId) {
@@ -116,7 +148,154 @@ async function cookieStoreForTab(tabId) {
 }
 
 async function cookiesFromStore(storeId) {
-  return collectAllowedCookies(storeId, (details) => chrome.cookies.getAll(details));
+    return collectAllowedCookies(storeId, (details) => chrome.cookies.getAll(details));
+}
+
+function requireExtensionSender(sender) {
+  const senderUrl = sender?.url || '';
+  const ownOrigin = `chrome-extension://${chrome.runtime.id}/`;
+  if (sender?.id !== chrome.runtime.id || !senderUrl.startsWith(ownOrigin)) {
+    throw new Error('扩展内部命令来源无效');
+  }
+}
+
+async function focusMessageVerificationPage(session) {
+  const stores = await chrome.cookies.getAllCookieStores();
+  const store = (stores || []).find((item) => item.id === session.storeId);
+  const storeTabIds = new Set(store?.tabIds || []);
+  const tabs = await chrome.tabs.query({
+    url: ['https://www.goofish.com/im*', 'https://goofish.com/im*'],
+  });
+  let tab = tabs.find((item) => item.id && storeTabIds.has(item.id));
+  if (tab?.id) {
+    tab = await chrome.tabs.update(tab.id, { active: true });
+    if (tab.windowId) await chrome.windows.update(tab.windowId, { focused: true });
+  } else {
+    tab = await chrome.tabs.create({ url: MESSAGE_URL, active: true });
+  }
+  const nextSession = { ...session, messageTabId: tab?.id || null };
+  await saveManualImportSession(nextSession);
+  return nextSession;
+}
+
+function manualImportError(result, status) {
+  const error = new Error(formatConsoleError(result, status));
+  error.code = result?.detail?.code || result?.error_code || '';
+  error.status = status;
+  return error;
+}
+
+async function postManualImport(session, payload) {
+  const response = await fetch(session.importUrl, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const result = await response.json().catch(() => ({}));
+  return { response, result };
+}
+
+async function runManualImport({ openVerificationPage = false } = {}) {
+  if (manualImportFlight) return manualImportFlight;
+  manualImportFlight = (async () => {
+    let session = await manualImportSession();
+    if (!session) return { state: 'idle', message: '' };
+    if (Number(session.expiresAt || 0) <= Date.now() / 1000) {
+      await clearManualImportSession();
+      return { state: 'expired', message: '配对已过期，请在监控台重新创建。' };
+    }
+
+    const cookies = await cookiesFromStore(session.storeId);
+    const payload = buildImportPayload({
+      protocolVersion: session.protocolVersion,
+      pairingId: session.pairingId,
+      pairingToken: session.pairingToken,
+      importUrl: session.importUrl,
+      consoleOrigin: session.consoleOrigin,
+      expiresAt: session.expiresAt,
+    }, cookies, navigator.userAgent);
+    const hasIdentity = payload.cookies.some((cookie) => cookie.name === 'unb' && cookie.value);
+    const hasCore = payload.cookies.some((cookie) => (
+      ['cookie2', '_m_h5_tk', 'sgcookie', 't'].includes(cookie.name) && cookie.value
+    ));
+    if (!hasIdentity || !hasCore) {
+      await clearManualImportSession();
+      throw new Error('未检测到完整闲鱼登录态。请先在当前浏览器登录闲鱼，再重新创建配对。');
+    }
+
+    let lastResult = {};
+    let lastStatus = 0;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const { response, result } = await postManualImport(session, payload);
+      lastResult = result;
+      lastStatus = response.status;
+      if (response.ok && result.success) {
+        await clearManualImportSession();
+        return {
+          state: 'success',
+          message: `导入成功，已验证 ${payload.cookies.length} 个 Cookie 字段。`,
+          cookieCount: payload.cookies.length,
+        };
+      }
+      if (isHumanVerificationResponse(result)) {
+        session = {
+          ...session,
+          state: 'verification_required',
+          message: '请在闲鱼官方消息页完成滑块验证，完成后扩展会自动继续导入。',
+          lastAttemptAt: Date.now(),
+        };
+        await saveManualImportSession(session);
+        chrome.alarms.create(MANUAL_IMPORT_ALARM, { periodInMinutes: 1 });
+        if (openVerificationPage) session = await focusMessageVerificationPage(session);
+        return publicManualImportStatus(session);
+      }
+      if (!isRetryableConsoleResponse(result, response.status)) {
+        await clearManualImportSession();
+        throw manualImportError(result, response.status);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 800 * (attempt + 1)));
+    }
+
+    session = {
+      ...session,
+      state: 'retryable_error',
+      message: formatConsoleError(lastResult, lastStatus),
+      lastAttemptAt: Date.now(),
+    };
+    await saveManualImportSession(session);
+    chrome.alarms.create(MANUAL_IMPORT_ALARM, { periodInMinutes: 1 });
+    return publicManualImportStatus(session);
+  })().finally(() => {
+    manualImportFlight = null;
+  });
+  return manualImportFlight;
+}
+
+function scheduleManualImportRetry() {
+  clearTimeout(manualImportDebounce);
+  manualImportDebounce = setTimeout(() => {
+    runManualImport().catch(() => undefined);
+  }, 900);
+}
+
+async function startManualImport(message) {
+  const pairing = message?.pairing || {};
+  const storeId = await cookieStoreForTab(message?.tabId);
+  const session = {
+    protocolVersion: Number(pairing.protocolVersion),
+    pairingId: String(pairing.pairingId || ''),
+    pairingToken: String(pairing.pairingToken || ''),
+    importUrl: String(pairing.importUrl || ''),
+    consoleOrigin: String(pairing.consoleOrigin || ''),
+    expiresAt: Number(pairing.expiresAt),
+    storeId,
+    state: 'validating',
+    message: '正在验证闲鱼登录状态…',
+    messageTabId: null,
+    createdAt: Date.now(),
+  };
+  await saveManualImportSession(session);
+  return runManualImport({ openVerificationPage: true });
 }
 
 async function signChallenge(identity, challenge, binding) {
@@ -449,6 +628,10 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo) => {
   Object.values(renewals).forEach((task) => {
     if (task.tabId === tabId) setTimeout(() => checkRenewalTask(task.taskId), 500);
   });
+  const manualSession = await manualImportSession();
+  if (manualSession && (!manualSession.messageTabId || manualSession.messageTabId === tabId)) {
+    scheduleManualImportRetry();
+  }
 });
 
 chrome.cookies.onChanged.addListener(async (changeInfo) => {
@@ -457,6 +640,7 @@ chrome.cookies.onChanged.addListener(async (changeInfo) => {
   Object.values(sessions).forEach((session) => scheduleImport(session.sessionId));
   const renewals = await renewalMap();
   Object.values(renewals).forEach((task) => setTimeout(() => checkRenewalTask(task.taskId), 500));
+  scheduleManualImportRetry();
 });
 
 async function injectConsoleBridgeIntoOpenTabs() {
@@ -481,12 +665,28 @@ chrome.runtime.onStartup.addListener(() => {
 });
 
 chrome.alarms.onAlarm.addListener((alarm) => {
-  if (alarm.name !== 'client-renewal-poll') return;
-  claimRenewalTask().catch(() => undefined);
+  if (alarm.name === 'client-renewal-poll') {
+    claimRenewalTask().catch(() => undefined);
+  } else if (alarm.name === MANUAL_IMPORT_ALARM) {
+    runManualImport().catch(() => undefined);
+  }
 });
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   (async () => {
+    if (message?.type === 'XMC_MANUAL_IMPORT_START') {
+      requireExtensionSender(sender);
+      return startManualImport(message);
+    }
+    if (message?.type === 'XMC_MANUAL_IMPORT_STATUS') {
+      requireExtensionSender(sender);
+      return publicManualImportStatus(await manualImportSession());
+    }
+    if (message?.type === 'XMC_MANUAL_IMPORT_CANCEL') {
+      requireExtensionSender(sender);
+      await clearManualImportSession();
+      return { state: 'cancelled', message: '已取消本次导入。' };
+    }
     requireConsoleSender(sender);
     if (message?.type === 'XMC_GET_DEVICE') {
       const identity = await deviceIdentity();

@@ -19,7 +19,45 @@ class ApplicationFactoryTests(unittest.IsolatedAsyncioTestCase):
             for method in definition
             if method.lower() in {"get", "post", "put", "patch", "delete", "options", "head"}
         }
-        self.assertEqual(len(signatures), 251)
+        self.assertEqual(len(signatures), 299)
+        self.assertEqual({s for s in signatures if s[1].startswith('/api/ai-replies')},
+                         {('GET', '/api/ai-replies/processing')})
+        settlement_signatures = {
+            ('GET', '/api/settlements/bootstrap'),
+            ('PUT', '/api/settlements/accounts/{account_id}/schedule'),
+            ('PUT', '/api/settlements/accounts/{account_id}/assignment'),
+            ('POST', '/api/settlements/accounts/{account_id}/periods/preview'),
+            ('POST', '/api/settlements/rules'),
+            ('PUT', '/api/settlements/rules/{rule_template_id}'),
+            ('GET', '/api/settlements/periods'),
+            ('POST', '/api/settlements/periods'),
+            ('GET', '/api/settlements/periods/{bill_id}'),
+            ('PUT', '/api/settlements/periods/{bill_id}'),
+            ('POST', '/api/settlements/periods/{bill_id}/confirm'),
+            ('POST', '/api/settlements/periods/{bill_id}/void'),
+            ('GET', '/api/settlements/periods/{bill_id}/source-diff'),
+            ('POST', '/api/settlements/periods/{bill_id}/receipts'),
+            ('POST', '/api/settlements/periods/{bill_id}/receipts/{receipt_id}/void'),
+            ('GET', '/api/settlements/partners/summary'),
+            ('POST', '/api/settlements/transfers'),
+        }
+        self.assertEqual({s for s in signatures if s[1].startswith('/api/settlements')},
+                         settlement_signatures)
+        feedback_signatures = {
+            ('POST', '/ai-reply-feedback'),
+            ('GET', '/ai-reply-feedback/recent-replies'),
+            ('GET', '/ai-reply-feedback/items/{feedback_id}'),
+            ('GET', '/ai-reply-feedback/candidates'),
+            ('GET', '/ai-reply-feedback/candidates/{candidate_id}'),
+            ('POST', '/ai-reply-feedback/candidates/{candidate_id}/faq-draft'),
+            ('POST', '/ai-reply-feedback/candidates/{candidate_id}/evaluations'),
+            ('POST', '/ai-reply-feedback/candidates/{candidate_id}/review'),
+            ('POST', '/ai-reply-feedback/candidates/{candidate_id}/publish'),
+            ('GET', '/ai-reply-feedback/versions'),
+            ('POST', '/ai-reply-feedback/versions/{version_id}/rollback'),
+        }
+        self.assertEqual({s for s in signatures if s[1].startswith('/ai-reply-feedback')},
+                         feedback_signatures)
         self.assertEqual(
             set(app.state.domain_routers),
             {

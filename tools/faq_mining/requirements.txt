@@ -1,0 +1,6 @@
+# 独立 venv（/tmp/faq-mining/.venv）专用；不要装进项目 .venv，也不要并入 requirements.lock。
+# 安装：python3 -m venv /tmp/faq-mining/.venv && /tmp/faq-mining/.venv/bin/pip install -r tools/faq_mining/requirements.txt
+sentence-transformers>=3.0
+scikit-learn>=1.4
+numpy>=1.26
+pytest>=8.0

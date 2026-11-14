@@ -1,0 +1,99 @@
+.monthly-partner-inline {
+  display: grid;
+  grid-template-columns: 172px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 18px;
+  padding: 14px 18px;
+  min-width: 0;
+}
+.monthly-partner-identity { display: flex; min-width: 0; align-items: center; gap: 12px; }
+.monthly-partner-icon { display: flex; flex-shrink: 0; align-items: center; justify-content: center; width: 40px; height: 40px; border-radius: 13px; background: #f3f4f6; color: #596273; }
+.monthly-partner-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #111827; font-size: 14px; line-height: 1.5; font-weight: 800; }
+.monthly-partner-note, .monthly-partner-subtotal { margin-top: 3px; color: #6b7280; font-size: 11px; line-height: 1.5; }
+.monthly-partner-subtotal { margin-top: 1px; font-variant-numeric: tabular-nums; }
+.monthly-partner-accounts { display: flex; min-width: 0; align-items: center; flex-wrap: wrap; gap: 8px; }
+.monthly-account-chip {
+  display: flex;
+  flex: 0 1 172px;
+  min-width: min(100%, 136px);
+  max-width: 100%;
+  min-height: 64px;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid #e5e7eb;
+  border-radius: 12px;
+  background: #fff;
+  text-align: left;
+  transition: border-color 150ms ease, box-shadow 150ms ease, background-color 150ms ease;
+}
+.monthly-account-chip:not(:disabled):hover {
+  border-color: #d6c958;
+  background: #fffde9;
+  box-shadow: 0 2px 7px rgb(17 24 39 / 4%);
+}
+.monthly-account-chip:focus-visible,
+.monthly-adjustments-toggle:focus-visible {
+  outline: 3px solid #ddbe00;
+  outline-offset: 2px;
+}
+.monthly-account-chip:disabled { cursor: wait; opacity: 0.65; }
+.monthly-chip-avatar { width: 36px; height: 36px; flex-shrink: 0; border-radius: 50%; object-fit: cover; }
+.monthly-chip-avatar > span { font-size: 15px; }
+.monthly-chip-copy { min-width: 0; }
+.monthly-chip-name { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; line-height: 1.5; font-weight: 600; color: #374151; }
+.monthly-chip-revenue { display: block; margin-top: 3px; font-size: 14px; line-height: 1.4; font-weight: 750; color: #111827; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.monthly-partner-finance { display: flex; min-width: 0; align-items: center; justify-content: flex-end; gap: 18px; }
+.monthly-partner-finance > button { flex-shrink: 0; font-size: 12px; padding-inline: 14px; }
+.monthly-partner-balances { display: grid; grid-template-columns: repeat(2, minmax(64px, 1fr)); gap: 16px; text-align: right; font-size: 11px; line-height: 1.5; color: #6b7280; }
+.monthly-partner-balances > div { min-width: 0; }
+.monthly-partner-balances strong { display: block; margin-top: 4px; color: #111827; font-size: 13px; font-weight: 750; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.monthly-partner-balances strong.text-amber-700 { color: #b45309; }
+
+.monthly-editor-overview {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  margin-top: 20px;
+}
+.monthly-editor-overview > div { min-width: 0; }
+.monthly-metric-label { display: block; margin-bottom: 6px; font-size: 11px; line-height: 1.6; font-weight: 500; color: #6b7280; }
+.monthly-editor-overview strong { display: block; overflow-wrap: anywhere; font-size: 14px; line-height: 1.5; font-weight: 750; color: #1f2937; font-variant-numeric: tabular-nums; }
+
+.monthly-account-editor { min-width: 0; }
+.monthly-editor-overview { margin: 0; padding: 15px; border-radius: 14px; background: #f8f9fb; }
+.monthly-editor-footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
+.monthly-editor-footer > span { flex: 1 1 200px; }
+.monthly-fee-equation { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 12px 14px; background: #fffce6; border-radius: 12px; font-size: 12px; line-height: 1.6; color: #6b5c11; }
+.monthly-fee-equation strong { font-size: 17px; color: #111827; font-variant-numeric: tabular-nums; }
+.monthly-adjustments-toggle { display: flex; width: 100%; min-height: 68px; justify-content: space-between; align-items: center; gap: 12px; padding: 12px 16px; text-align: left; background: #fafbfc; }
+.monthly-selection-list { max-height: 250px; overflow-y: auto; overscroll-behavior: contain; border: 1px solid #e5e7eb; border-radius: 10px; background: white; }
+.monthly-selection-option { display: flex; min-height: 56px; align-items: center; gap: 8px; padding: 10px; border-bottom: 1px solid #f3f4f6; color: #374151; font-size: 12px; cursor: pointer; }
+.monthly-selection-option:last-child { border-bottom: 0; }
+.monthly-selection-option > input { width: 18px; height: 18px; flex-shrink: 0; accent-color: #111827; }
+.monthly-selection-option > span:nth-child(2) { min-width: 0; flex: 1; overflow-wrap: anywhere; }
+.monthly-selection-amount { flex-shrink: 0; color: #6b7280; font-variant-numeric: tabular-nums; }
+
+@media (max-width: 1199px) {
+  .monthly-partner-inline { grid-template-columns: minmax(140px, 1fr) auto; gap: 12px; }
+  .monthly-partner-identity { grid-column: 1; grid-row: 1; }
+  .monthly-partner-accounts { grid-column: 1 / -1; grid-row: 2; }
+  .monthly-partner-finance { grid-column: 2; grid-row: 1; }
+}
+@media (max-width: 639px) {
+  .monthly-partner-inline { grid-template-columns: minmax(0, 1fr); padding: 14px; }
+  .monthly-partner-identity { grid-column: 1; grid-row: 1; }
+  .monthly-partner-accounts { grid-column: 1; grid-row: 2; }
+  .monthly-partner-finance { grid-column: 1; grid-row: 3; justify-content: space-between; gap: 12px; }
+  .monthly-partner-balances { gap: 12px; text-align: left; flex: 1; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .monthly-account-chip { flex: 1 1 136px; }
+  .monthly-editor-overview { gap: 8px; }
+  .monthly-editor-overview { padding: 12px; }
+  .monthly-editor-footer > div { width: 100%; }
+  .monthly-editor-footer > div > button { flex: 1; padding-inline: 10px; }
+  .monthly-account-editor .settlement-field { font-size: 16px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .monthly-account-chip, .monthly-adjustments-toggle svg { transition: none; }
+}

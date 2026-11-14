@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { AccountDetail, AccountSessionRefreshStatus, AIProviderProfile, AIReplySettings, AutoReplyDiagnostics } from '../types';
 import AITrainingLab from './AITrainingLab';
+import SupportInbox from './SupportInbox';
 import ModelSelector from './ModelSelector';
 import { InlineNotice, StatusBadge, ToggleControl } from './ui/StatusControls';
 import { confirmDialog } from './ui/ConfirmDialog';
@@ -85,9 +86,9 @@ interface BrowserInteractionDescriptor {
 }
 
 const DEFAULT_COOKIE_REFRESH_INTERVAL_MINUTES = 1440;
-const CLIENT_BROWSER_EXTENSION_VERSION = '1.2.3';
+const CLIENT_BROWSER_EXTENSION_VERSION = '1.2.4';
 const CLIENT_BROWSER_PROTOCOL_VERSION = 1;
-const CLIENT_BROWSER_EXTENSION_URL = '/static/downloads/xianyu-browser-bridge-1.2.3.zip';
+const CLIENT_BROWSER_EXTENSION_URL = `/static/downloads/xianyu-browser-bridge-${CLIENT_BROWSER_EXTENSION_VERSION}.zip`;
 
 type ClientBrowserConnectionState = {
   state:
@@ -140,7 +141,7 @@ const ACTIVE_API_QR_STATES = new Set([
   'verification_required',
   'processing',
 ]);
-const ACTIVE_EXTENSION_PAIRING_STATES = new Set(['waiting', 'received', 'validating']);
+const ACTIVE_EXTENSION_PAIRING_STATES = new Set(['waiting', 'received', 'validating', 'verification_required']);
 const COOKIE_REFRESH_INTERVAL_OPTIONS = [
   { value: 60, label: '1 小时' },
   { value: 360, label: '6 小时' },
@@ -239,6 +240,7 @@ const AccountList: React.FC<AccountListProps> = () => {
   const officialPollingRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const extensionPollingRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const extensionPollingInFlightRef = useRef(false);
+  const extensionPairingGenerationRef = useRef(0);
   const clientBrowserPollingRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const clientBrowserCommandRef = useRef<Map<string, {
     resolve: (value: unknown) => void;
@@ -280,6 +282,8 @@ const AccountList: React.FC<AccountListProps> = () => {
   const [editingAccount, setEditingAccount] = useState<AccountDetail | null>(null);
   const [trainingAccount, setTrainingAccount] = useState<AccountDetail | null>(null);
   const [diagnostics, setDiagnostics] = useState<Record<string, AutoReplyDiagnostics>>({});
+  const diagnosisGenerationRef = useRef<Record<string, number>>({});
+  const aiSettingsLoadGenerationRef = useRef(0);
   const [diagnosingId, setDiagnosingId] = useState<string>('');
   const [sessionStatuses, setSessionStatuses] = useState<Record<string, AccountSessionRefreshStatus>>({});
   const [refreshingSessionId, setRefreshingSessionId] = useState<string>('');
@@ -344,6 +348,7 @@ const AccountList: React.FC<AccountListProps> = () => {
     custom_prompts: '',
   });
   const [saving, setSaving] = useState(false);
+  const [supportOpen, setSupportOpen] = useState(() => /^#support=[a-f0-9]{32}$/.test(location.hash));
   const [aiProviders, setAiProviders] = useState<AIProviderProfile[]>([]);
   const [testingProvider, setTestingProvider] = useState(false);
   const [refreshingModels, setRefreshingModels] = useState(false);
@@ -1083,6 +1088,7 @@ const AccountList: React.FC<AccountListProps> = () => {
   };
 
   const openAIModal = async (account: AccountDetail) => {
+    const generation = ++aiSettingsLoadGenerationRef.current;
     setEditingAccount(account);
     setAiSaveNotice(null);
     setReplyStrategies([]);
@@ -1102,6 +1108,7 @@ const AccountList: React.FC<AccountListProps> = () => {
             error: error instanceof Error ? error.message : '高级回复策略加载失败',
           })),
       ]);
+      if (generation !== aiSettingsLoadGenerationRef.current) return;
       setAiProviders(providerResult.providers);
       setReplyStrategies(strategyResult.data);
       setReplyStrategiesError(strategyResult.error);
@@ -1133,25 +1140,35 @@ const AccountList: React.FC<AccountListProps> = () => {
       });
     } catch (e) {
       console.error('Failed to load AI settings:', e);
-      replyStrategiesBaselineRef.current = JSON.stringify([]);
-      setReplyStrategiesError(e instanceof Error ? e.message : 'AI 设置加载失败');
-      setReplyStrategiesExpanded(true);
+      if (generation === aiSettingsLoadGenerationRef.current) {
+        setPageNotice({ tone: 'error', text: e instanceof Error ? e.message : 'AI 设置加载失败，请重试' });
+      }
+      // 未读到当前账号的设置时，不展示默认关闭或上个账号的可编辑表单。
+      return;
     } finally {
-      setReplyStrategiesLoading(false);
-      setSaving(false);
+      if (generation === aiSettingsLoadGenerationRef.current) {
+        setReplyStrategiesLoading(false);
+        setSaving(false);
+      }
     }
-    setActiveModal('ai-settings');
+    if (generation === aiSettingsLoadGenerationRef.current) setActiveModal('ai-settings');
   };
 
   const handleDiagnose = async (account: AccountDetail) => {
+    const generation = (diagnosisGenerationRef.current[account.id] || 0) + 1;
+    diagnosisGenerationRef.current[account.id] = generation;
     setDiagnosingId(account.id);
     try {
       const result = await getAutoReplyDiagnostics(account.id);
+      if (diagnosisGenerationRef.current[account.id] !== generation) return;
       setDiagnostics((current) => ({ ...current, [account.id]: result }));
     } catch (error) {
+      if (diagnosisGenerationRef.current[account.id] !== generation) return;
       setPageNotice({ tone: 'error', text: error instanceof Error ? error.message : '诊断失败' });
     } finally {
-      setDiagnosingId('');
+      if (diagnosisGenerationRef.current[account.id] === generation) {
+        setDiagnosingId((current) => current === account.id ? '' : current);
+      }
     }
   };
 
@@ -1382,6 +1399,14 @@ const AccountList: React.FC<AccountListProps> = () => {
       if (!confirmed) {
         throw new Error('服务器返回的配置与刚保存的值不一致，请重试');
       }
+      // 保存成功后旧诊断失效；也阻止保存前发出的慢请求重新写回旧结论。
+      diagnosisGenerationRef.current[editingAccount.id] = (diagnosisGenerationRef.current[editingAccount.id] || 0) + 1;
+      setDiagnosingId((current) => current === editingAccount.id ? '' : current);
+      setDiagnostics((current) => {
+        const next = { ...current };
+        delete next[editingAccount.id];
+        return next;
+      });
       setActiveModal(null);
       await loadAccounts();
       setPageNotice({ tone: 'success', text: `AI 自动回复已${saved.ai_enabled ? '开启并保存' : '关闭并保存'}` });
@@ -1507,20 +1532,23 @@ const AccountList: React.FC<AccountListProps> = () => {
 
   const startExtensionPairingPolling = (pairingId: string, flowGeneration: number) => {
     clearExtensionPolling();
+    const pairingGeneration = extensionPairingGenerationRef.current;
+    const isCurrentPairing = () => (
+      flowGeneration === loginFlowGenerationRef.current
+      && pairingGeneration === extensionPairingGenerationRef.current
+    );
     extensionPollingRef.current = setInterval(async () => {
-      if (
-        flowGeneration !== loginFlowGenerationRef.current
-        || extensionPollingInFlightRef.current
-      ) return;
+      if (!isCurrentPairing() || extensionPollingInFlightRef.current) return;
       extensionPollingInFlightRef.current = true;
       try {
         const pairing = await getBrowserExtensionPairing(pairingId);
-        if (flowGeneration !== loginFlowGenerationRef.current) return;
+        if (!isCurrentPairing()) return;
         setExtensionPairing((current) => current ? { ...current, ...pairing } : pairing);
         setExtensionMessage(pairing.message || '等待扩展导入');
         if (pairing.status === 'success') {
           clearExtensionPolling();
           const confirmation = await refreshAndConfirmAccount(pairing.account_id, flowGeneration);
+          if (!isCurrentPairing()) return;
           if (confirmation === 'confirmed') {
             finishAddFlow();
           } else if (confirmation === 'missing' || confirmation === 'refresh_failed') {
@@ -1530,16 +1558,22 @@ const AccountList: React.FC<AccountListProps> = () => {
           clearExtensionPolling();
         }
       } catch (error) {
-        if (flowGeneration !== loginFlowGenerationRef.current) return;
+        if (!isCurrentPairing()) return;
         clearExtensionPolling();
         setExtensionMessage(error instanceof Error ? error.message : '配对状态检查失败');
       } finally {
-        extensionPollingInFlightRef.current = false;
+        if (isCurrentPairing()) extensionPollingInFlightRef.current = false;
       }
     }, 1500);
   };
 
   const createExtensionPairingForFlow = async (flowGeneration: number) => {
+    // Cancelling the interval cannot cancel an earlier HTTP request.
+    const pairingGeneration = ++extensionPairingGenerationRef.current;
+    const isCurrentPairing = () => (
+      flowGeneration === loginFlowGenerationRef.current
+      && pairingGeneration === extensionPairingGenerationRef.current
+    );
     clearExtensionPolling();
     setExtensionBusy(true);
     setExtensionPairing(null);
@@ -1547,15 +1581,15 @@ const AccountList: React.FC<AccountListProps> = () => {
     setExtensionMessage('正在创建一次性配对');
     try {
       const pairing = await createBrowserExtensionPairing();
-      if (flowGeneration !== loginFlowGenerationRef.current) return;
+      if (!isCurrentPairing()) return;
       setExtensionPairing(pairing);
-      setExtensionMessage('配对已创建，请复制到 Chrome 扩展；五分钟内有效且只能使用一次。');
+      setExtensionMessage('配对已创建，请复制到 Chrome 扩展；五分钟内有效，验证通过后完成一次导入。');
       startExtensionPairingPolling(pairing.pairing_id, flowGeneration);
     } catch (error) {
-      if (flowGeneration !== loginFlowGenerationRef.current) return;
+      if (!isCurrentPairing()) return;
       setExtensionMessage(error instanceof Error ? error.message : '创建配对失败');
     } finally {
-      if (flowGeneration === loginFlowGenerationRef.current) {
+      if (isCurrentPairing()) {
         setExtensionBusy(false);
       }
     }
@@ -1608,6 +1642,10 @@ const AccountList: React.FC<AccountListProps> = () => {
           ? '请按官方页面提示完成验证，系统会自动检测'
           : '正在识别闲鱼安全验证方式，请稍候')
       );
+    } else if (statusRes.status === 'interrupted') {
+      clearQRPolling();
+      setQrStatus('error');
+      setQrMessage(statusRes.message || '服务已重启，请重新生成二维码');
     } else if (statusRes.status === 'not_found') {
       clearQRPolling();
       setQrStatus('error');
@@ -2309,6 +2347,9 @@ const AccountList: React.FC<AccountListProps> = () => {
       </div>
 
       {pageNotice && <InlineNotice tone={pageNotice.tone}>{pageNotice.text}</InlineNotice>}
+
+      <button className="min-h-11 px-4 py-2 rounded-xl border border-gray-200 bg-white font-semibold" aria-expanded={supportOpen} onClick={() => setSupportOpen(!supportOpen)}>通知与人工待办</button>
+      {supportOpen && <SupportInbox accounts={accounts} />}
 
       {/* Account Grid */}
       <div className="grid grid-cols-1 gap-6">
@@ -3032,15 +3073,31 @@ const AccountList: React.FC<AccountListProps> = () => {
                         )}
 
                         {extensionMessage && (
-                          <p className={`rounded-2xl px-4 py-3 text-sm font-medium ${
+                          <div role="status" aria-live="polite" className={`rounded-2xl px-4 py-3 text-sm font-medium ${
                             extensionPairing?.status === 'success'
                               ? 'bg-green-50 text-green-700'
-                              : extensionPairing?.status === 'failed' || extensionPairing?.status === 'expired'
-                                ? 'bg-red-50 text-red-700'
-                                : 'bg-gray-50 text-gray-600'
+                              : extensionPairing?.status === 'verification_required'
+                                ? 'bg-amber-50 text-amber-800'
+                                : extensionPairing?.status === 'failed' || extensionPairing?.status === 'expired'
+                                  ? 'bg-red-50 text-red-700'
+                                  : 'bg-gray-50 text-gray-600'
                           }`}>
-                            {extensionMessage}
-                          </p>
+                            {extensionPairing?.status === 'verification_required' ? (
+                              <>
+                                <p className="font-bold">闲鱼消息页需要安全验证</p>
+                                <p className="mt-1 leading-6">请在闲鱼官方消息页完成验证。当前配对会保留，完成后扩展会自动重试；配对过期后请重新创建。</p>
+                                <a
+                                  href="https://www.goofish.com/im"
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="mt-2 inline-flex min-h-11 items-center gap-2 font-bold underline underline-offset-4"
+                                >
+                                  <ExternalLink className="h-4 w-4" />
+                                  打开闲鱼消息页完成验证
+                                </a>
+                              </>
+                            ) : extensionMessage}
+                          </div>
                         )}
 
                         <ol className="list-decimal space-y-1 pl-5 text-xs leading-5 text-gray-500">

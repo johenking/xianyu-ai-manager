@@ -9,6 +9,7 @@ import base64
 import os
 import random
 from enum import Enum
+from types import SimpleNamespace
 from urllib.parse import quote, urlparse, urlunparse
 from loguru import logger
 import websockets
@@ -59,6 +60,13 @@ from utils.xianyu_message import (
     message_has_content,
     normalize_operation_message,
 )
+from services.ai_conversation_reply import ConversationReplyCoordinator
+from services.ai_conversation_state import (
+    AIConversationStateService,
+    quality_mode as conversation_quality_mode,
+)
+from services.ai_reply_delivery import AIReplyDeliveryService, NO_RETRY_STATES
+from services.ai_reply_policy import repair_enabled as ai_reply_repair_enabled
 
 AUTO_DELIVERY_SOURCE_PAID_NOTICE = "paid_notice"
 AUTO_DELIVERY_SOURCE_BARGAIN_FREESHIPPING = "bargain_freeshipping"
@@ -121,6 +129,18 @@ L3_KEEPALIVE_RESEED_CODES = frozenset({
     "fast_entry_unavailable",
     "profile_missing",
     "profile_corrupt",
+})
+
+# 与 cookie2 绑定的会话一致性 cookie（小写）。换发续签轮换了 cookie2 后，若把旧
+# 会话独有、档案未随之轮换的这几个残留一起并进新罐，mtop 校验整罐会因「新 cookie2
+# + 旧会话残留」不一致而判 FAIL_SYS_SESSION_EXPIRED（2026-08-30 小梅 session_expired
+# 根因）。新会话身份已换代，这些旧会话绑定值必须弃，不能污染换发出来的干净会话。
+SESSION_BOUND_RESIDUE_COOKIE_NAMES = frozenset({
+    "csg",
+    "siv20",
+    "jsessionid",
+    "ivactiontype",
+    "tmp0",
 })
 
 # 连续失败久拖不决时的退避下限（阈值, 秒）。登录态失效与平台风控不会因为每 30 秒
@@ -204,6 +224,10 @@ def summarize_notification_email_subject(message: str) -> str:
 
 class DirectMessageNotSubmitted(RuntimeError):
     """The direct conversation was not created, so no message write occurred."""
+
+
+class CustomerMessageOutcomeUnknown(RuntimeError):
+    """A buyer-visible MessageSend started, but its platform ACK is inconclusive."""
 
 
 def _invite_bridge_owns_item(cookie_id: str, item_id: str) -> bool:
@@ -508,6 +532,25 @@ logger.add(
 )
 
 class XianyuLive:
+    # 用户明确指定为“无论收到什么都发固定文案”的账号；仅保存不可逆身份摘要。
+    _UNIFIED_EVENT_REPLY_ACCOUNT_HASHES = frozenset({
+        "1e8a3c3f27f2ac677587ca151584e485fafbf0fa99e4bd95e1d750ec5fb744bc",
+        "239981e1aff3c75aa03e7be784648d4c5a8bfb15873005a3f54acf05e893aeb8",
+    })
+
+    CUSTOMER_REPLY_FALLBACK = "您好，请直接说下需求，我来帮您处理。"
+    _CUSTOMER_REPLY_BANNED_COMPACT = ("gpt", "chatgpt", "openai")
+
+    @classmethod
+    def _sanitize_customer_reply(cls, text):
+        """Block GPT-family terms at the final customer-visible text boundary."""
+        value = str(text or "")
+        compact = re.sub(r"[^a-z0-9]+", "", value.casefold())
+        if any(term in compact for term in cls._CUSTOMER_REPLY_BANNED_COMPACT):
+            logger.warning("客户可见回复命中禁词，已替换为固定兜底文案")
+            return cls.CUSTOMER_REPLY_FALLBACK
+        return text
+
     # 类级别的锁字典，为每个order_id维护一个锁（用于自动发货）
     _order_locks = defaultdict(lambda: asyncio.Lock())
     # 记录锁的最后使用时间，用于清理
@@ -649,6 +692,9 @@ class XianyuLive:
         if self.item_sync_task:
             status = "已完成" if self.item_sync_task.done() else "运行中"
             other_tasks_status.append(f"商品同步任务({status})")
+        if self.ai_reply_delivery_task:
+            status = "已完成" if self.ai_reply_delivery_task.done() else "运行中"
+            other_tasks_status.append(f"AI回复投递恢复任务({status})")
 
         if other_tasks_status:
             logger.info(f"【{self.cookie_id}】其他任务继续运行（不依赖WebSocket）: {', '.join(other_tasks_status)}")
@@ -693,6 +739,12 @@ class XianyuLive:
                 else:
                     logger.debug(f"【{self.cookie_id}】商品同步任务已完成，跳过")
 
+            if self.ai_reply_delivery_task:
+                if not self.ai_reply_delivery_task.done():
+                    tasks_to_cancel.append(("AI回复投递恢复任务", self.ai_reply_delivery_task))
+                else:
+                    logger.debug(f"【{self.cookie_id}】AI回复投递恢复任务已完成，跳过")
+
             if not tasks_to_cancel:
                 logger.info(f"【{self.cookie_id}】没有后台任务需要取消（所有任务已完成或不存在）")
                 # 立即重置任务引用
@@ -701,6 +753,7 @@ class XianyuLive:
                 self.cleanup_task = None
                 self.cookie_refresh_task = None
                 self.item_sync_task = None
+                self.ai_reply_delivery_task = None
                 return
 
             logger.info(f"【{self.cookie_id}】开始取消 {len(tasks_to_cancel)} 个未完成的后台任务...")
@@ -836,6 +889,7 @@ class XianyuLive:
             self.cleanup_task = None
             self.cookie_refresh_task = None
             self.item_sync_task = None
+            self.ai_reply_delivery_task = None
             logger.info(f"【{self.cookie_id}】后台任务引用已全部重置")
 
     def _calculate_retry_delay(self, error_msg: str) -> float:
@@ -1034,6 +1088,19 @@ class XianyuLive:
             logger.error(f"【{self.cookie_id}】清理日志文件时出错: {self._safe_str(e)}")
             return 0
 
+    @staticmethod
+    def _resolve_device_id(runtime_state, user_id) -> str:
+        """交接会话必须沿用与其 Token 配对的 device_id。
+
+        消息 Token 是按 (session, device_id) 配对签发的（refresh_token 探测时
+        把 self.device_id 传给 mtop）。generate_device_id 每次调用产出全新随机
+        值，若交接只带 token 不带 device_id，新监听会拿「旧 token + 新 did」
+        注册 WebSocket，必然 401 device_id_or_appkey_is_not_equal——这正是
+        2026-08-30 小梅免密续签后掉线的根因。
+        """
+        handoff_device_id = str((runtime_state or {}).get("device_id") or "").strip()
+        return handoff_device_id or generate_device_id(user_id)
+
     def __init__(
         self,
         cookies_str=None,
@@ -1065,7 +1132,7 @@ class XianyuLive:
         self.myid = self.cookies['unb']
         self._account_profile_synced = False
         logger.info(f"【{cookie_id}】用户ID: {self.myid}")
-        self.device_id = generate_device_id(self.myid)
+        self.device_id = self._resolve_device_id(runtime_state, self.myid)
 
         # 心跳相关配置
         self.heartbeat_interval = HEARTBEAT_INTERVAL
@@ -1178,6 +1245,8 @@ class XianyuLive:
         self._websocket_bootstrap_active = False
         self._websocket_bootstrap_error = None
         self._websocket_bootstrap_sync_event = None
+        self.ai_reply_delivery_task = None
+        self._active_ai_reply_deliveries = {}
 
 
         # 滑块验证相关
@@ -1205,7 +1274,9 @@ class XianyuLive:
         self.message_debounce_lock = asyncio.Lock()  # 防抖任务管理的锁
 
         # 消息去重机制：防止同一条消息被处理多次
-        self.processed_message_ids = {}  # 存储已处理的消息ID和时间戳 {message_id: timestamp}
+        # 消息去重记录区分 pending/completed。pending 只代表已进入防抖等待，
+        # 防抖被后续消息取消时必须释放，避免一条从未处理的消息被永久吞掉。
+        self.processed_message_ids = {}
         self.processed_message_ids_lock = asyncio.Lock()  # 消息ID去重的锁
         self.processed_message_ids_max_size = 10000  # 最大保存10000个消息ID，防止内存泄漏
         self.message_expire_time = 3600  # 消息过期时间（秒），默认1小时后可以重复回复
@@ -1592,6 +1663,22 @@ class XianyuLive:
             logger.error(f"【{self.cookie_id}】提取订单ID失败: {self._safe_str(e)}")
             return None
 
+    @staticmethod
+    def _extract_text_order_id(message: str) -> str:
+        """从买家文本提取带订单语义的数字，避免把手机号/金额当订单号。"""
+        text = str(message or '')
+        labeled = re.search(
+            r'(?:订单(?:号|编号)?|order\s*id)\s*[:：#]?\s*(\d{12,24})',
+            text, re.IGNORECASE,
+        )
+        if labeled:
+            return labeled.group(1)
+        if any(token in text for token in ('订单', '发货', '物流', '退款', '售后', '付款')):
+            numbers = re.findall(r'(?<!\d)(\d{12,24})(?!\d)', text)
+            if len(numbers) == 1:
+                return numbers[0]
+        return None
+
     async def _verify_paid_order_for_delivery(
         self,
         order_id: str,
@@ -1911,32 +1998,74 @@ class XianyuLive:
                 self.confirmed_orders[order_id] = time.time()
 
             phase = "buyer_delivery"
+            stability_policy = self._chat_stability_policy()
             for delivery_index, delivery_content in enumerate(delivery_contents):
-                if delivery_content.startswith("__IMAGE_SEND__"):
-                    image_data = delivery_content.replace("__IMAGE_SEND__", "", 1)
-                    card_id = None
-                    if "|" in image_data:
-                        card_id_str, image_url = image_data.split("|", 1)
-                        try:
-                            card_id = int(card_id_str)
-                        except ValueError:
-                            card_id = None
+                try:
+                    if delivery_content.startswith("__IMAGE_SEND__"):
+                        image_data = delivery_content.replace("__IMAGE_SEND__", "", 1)
+                        card_id = None
+                        if "|" in image_data:
+                            card_id_str, image_url = image_data.split("|", 1)
+                            try:
+                                card_id = int(card_id_str)
+                            except ValueError:
+                                card_id = None
+                        else:
+                            image_url = image_data
+                        response = await self.send_image_msg(
+                            websocket,
+                            chat_id,
+                            buyer_id,
+                            image_url,
+                            card_id=card_id,
+                        )
                     else:
-                        image_url = image_data
-                    await self.send_image_msg(
-                        websocket,
-                        chat_id,
-                        buyer_id,
-                        image_url,
-                        card_id=card_id,
-                    )
-                else:
-                    await self.send_msg(
-                        websocket,
-                        chat_id,
-                        buyer_id,
-                        delivery_content,
-                    )
+                        response = await self.send_msg(
+                            websocket,
+                            chat_id,
+                            buyer_id,
+                            delivery_content,
+                        )
+                except CustomerMessageOutcomeUnknown:
+                    quarantine("buyer_message_ambiguous")
+                    return {
+                        "success": False,
+                        "partial": True,
+                        "error_code": "buyer_message_ambiguous",
+                        "attempt_id": attempt_id,
+                        "expected_count": expected_quantity,
+                        "sent_count": sent_count,
+                        "manual_review": True,
+                    }
+                except Exception as exc:
+                    not_sent_reason = self._chat_not_sent_reason(exc)
+                    if not_sent_reason:
+                        quarantine("buyer_message_not_sent")
+                        return {
+                            "success": False,
+                            "partial": True,
+                            "error_code": "buyer_message_not_sent",
+                            "not_sent_reason": not_sent_reason,
+                            "attempt_id": attempt_id,
+                            "expected_count": expected_quantity,
+                            "sent_count": sent_count,
+                            "manual_review": True,
+                        }
+                    raise
+
+                if stability_policy is not None:
+                    delivery_status = self._customer_send_status(response)
+                    if delivery_status != "succeeded":
+                        quarantine(f"buyer_message_{delivery_status}")
+                        return {
+                            "success": False,
+                            "partial": True,
+                            "error_code": f"buyer_message_{delivery_status}",
+                            "attempt_id": attempt_id,
+                            "expected_count": expected_quantity,
+                            "sent_count": sent_count,
+                            "manual_review": True,
+                        }
                 sent_count += 1
                 if delivery_index < len(delivery_contents) - 1:
                     await asyncio.sleep(1)
@@ -2354,6 +2483,699 @@ class XianyuLive:
             )
         )
 
+    def _chat_stability_policy(self):
+        """Return the opt-in chat stability policy; missing service means legacy behavior."""
+        try:
+            from services.chat_send_scheduler import chat_stability_policy
+        except ImportError:
+            return None
+        return chat_stability_policy(
+            getattr(self, "cookie_id", ""),
+            getattr(self, "user_id", None),
+            db_manager,
+        )
+
+    def _ai_reply_repair_enabled(self) -> bool:
+        """读取独立回复修复灰度；异常时保持关闭。"""
+        try:
+            return bool(ai_reply_repair_enabled(self.cookie_id, db_manager))
+        except Exception:
+            return False
+
+    @staticmethod
+    def _delivery_context_matches(
+        context: dict | None,
+        *,
+        event_id: str,
+        generation: int,
+    ) -> bool:
+        return bool(
+            isinstance(context, dict)
+            and str(context.get("event_id") or "") == str(event_id or "")
+            and int(context.get("generation") or 0) == int(generation or 0)
+            and int(context.get("job_id") or 0) > 0
+            and str(context.get("lease_token") or "")
+        )
+
+    def _delivery_context(self, event_id: str, generation: int) -> dict | None:
+        contexts = getattr(self, "_active_ai_reply_deliveries", {})
+        context = contexts.get(str(event_id or "")) if isinstance(contexts, dict) else None
+        return context if self._delivery_context_matches(
+            context,
+            event_id=event_id,
+            generation=generation,
+        ) else None
+
+    def _record_ai_reply_delivery_generation_result(
+        self, event_id: str, generation: int, result: str,
+    ) -> None:
+        """仅更新当前事件的生成结果；共享 last_ai_result 只用于观测。"""
+        context = self._delivery_context(event_id, generation)
+        if context is not None:
+            context["generation_result"] = str(result or "")
+
+    def _mark_ai_reply_delivery_workflow_complete(
+        self, event_id: str, generation: int,
+    ) -> None:
+        """标记本轮计划中的买家可见分段已经全部完成。"""
+        context = self._delivery_context(event_id, generation)
+        if context is not None:
+            context["workflow_complete"] = True
+
+    async def _validate_ai_reply_delivery_send(
+        self,
+        *,
+        websocket,
+        chat_id: str,
+        buyer_id: str,
+        item_id: str,
+        event_id: str,
+        generation: int,
+        respect_pause: bool,
+    ) -> dict:
+        """在不可逆发送前重新核对账号、会话、代次和任务租约。"""
+        from services.chat_send_scheduler import NotSent
+        from ai_reply_engine import ai_reply_engine
+
+        context = self._delivery_context(event_id, generation)
+        if context is None:
+            raise NotSent("delivery_job_context_missing")
+        if not self._ai_reply_repair_enabled():
+            raise NotSent("repair_rollout_disabled")
+        if (
+            websocket is None
+            or getattr(websocket, "closed", False)
+            or getattr(self, "ws", None) is not websocket
+        ):
+            raise NotSent("connection_changed")
+        try:
+            current_owner = int(db_manager.get_cookie_user_id(self.cookie_id) or 0)
+            expected_owner = int(getattr(self, "user_id", 0) or 0)
+        except (TypeError, ValueError):
+            current_owner = 0
+            expected_owner = 0
+        if current_owner <= 0 or current_owner != expected_owner:
+            raise NotSent("account_owner_changed")
+        if not db_manager.get_cookie_status(self.cookie_id):
+            raise NotSent("account_disabled")
+        if not AUTO_REPLY.get('enabled', True):
+            raise NotSent("auto_reply_disabled")
+        if conversation_quality_mode(self.cookie_id) != 'on':
+            raise NotSent("quality_disabled")
+        if not ai_reply_engine.is_ai_enabled(self.cookie_id):
+            raise NotSent("ai_disabled")
+        if not db_manager.get_item_info(self.cookie_id, item_id):
+            raise NotSent("item_unavailable")
+        refresh_status = db_manager.get_account_session_refresh(self.cookie_id) or {}
+        if self._session_refresh_blocks_listener(refresh_status):
+            raise NotSent("session_requires_human_action")
+        if respect_pause and pause_manager.is_chat_paused(chat_id, self.cookie_id):
+            raise NotSent("chat_paused")
+
+        current = await asyncio.to_thread(
+            AIConversationStateService(db_manager).is_current,
+            cookie_id=self.cookie_id,
+            chat_id=chat_id,
+            buyer_id=buyer_id,
+            item_id=item_id,
+            event_id=event_id,
+            generation=int(generation or 0),
+        )
+        if not current:
+            raise NotSent("conversation_generation_stale")
+
+        # 代次核验发生在线程中；回来后再读一次所有可变门禁与租约。
+        if (
+            websocket is None
+            or getattr(websocket, "closed", False)
+            or getattr(self, "ws", None) is not websocket
+        ):
+            raise NotSent("connection_changed")
+        if int(db_manager.get_cookie_user_id(self.cookie_id) or 0) != expected_owner:
+            raise NotSent("account_owner_changed")
+        if not db_manager.get_cookie_status(self.cookie_id):
+            raise NotSent("account_disabled")
+        if not AUTO_REPLY.get('enabled', True):
+            raise NotSent("auto_reply_disabled")
+        if conversation_quality_mode(self.cookie_id) != 'on':
+            raise NotSent("quality_disabled")
+        if not ai_reply_engine.is_ai_enabled(self.cookie_id):
+            raise NotSent("ai_disabled")
+        if not db_manager.get_item_info(self.cookie_id, item_id):
+            raise NotSent("item_unavailable")
+        refresh_status = db_manager.get_account_session_refresh(self.cookie_id) or {}
+        if self._session_refresh_blocks_listener(refresh_status):
+            raise NotSent("session_requires_human_action")
+        if respect_pause and pause_manager.is_chat_paused(chat_id, self.cookie_id):
+            raise NotSent("chat_paused")
+        service = AIReplyDeliveryService(db_manager)
+        if not service.lease_valid(
+            int(context["job_id"]),
+            str(context["lease_token"]),
+        ):
+            raise NotSent("delivery_lease_lost")
+        return context
+
+    async def _request_customer_send_with_delivery(
+        self,
+        *,
+        websocket,
+        body,
+        chat_id: str,
+        buyer_id: str,
+        item_id: str,
+        event_id: str,
+        generation: int,
+        respect_pause: bool,
+        timeout: float = 10,
+    ):
+        """写前持久化提交证据，并把匹配 ACK 映射回任务账本。"""
+        from services.chat_send_scheduler import NotSent
+
+        context = await self._validate_ai_reply_delivery_send(
+            websocket=websocket,
+            chat_id=chat_id,
+            buyer_id=buyer_id,
+            item_id=item_id,
+            event_id=event_id,
+            generation=generation,
+            respect_pause=respect_pause,
+        )
+        service = AIReplyDeliveryService(db_manager)
+        marker = await asyncio.to_thread(
+            service.prepare_segment,
+            int(context["job_id"]),
+            str(context["lease_token"]),
+            chat_id=chat_id,
+            buyer_id=buyer_id,
+            item_id=item_id,
+            event_id=event_id,
+        )
+        if marker in {"already_succeeded", "already_uncertain"}:
+            await asyncio.to_thread(
+                service.adopt_preexisting_outcome,
+                int(context["job_id"]),
+                str(context["lease_token"]),
+                outcome=("succeeded" if marker == "already_succeeded" else "uncertain"),
+            )
+            raise CustomerMessageOutcomeUnknown("previous message submission already recorded")
+        if marker != "marked":
+            raise NotSent(f"delivery_prepare_{marker}")
+
+        try:
+            response = await self._request_lwp_response(
+                websocket,
+                "/r/MessageSend/sendByReceiverScope",
+                body=body,
+                timeout=timeout,
+            )
+        except asyncio.CancelledError:
+            await asyncio.to_thread(
+                service.mark_segment_outcome,
+                int(context["job_id"]),
+                str(context["lease_token"]),
+                outcome="uncertain",
+                reason="send_cancelled_after_submit",
+            )
+            raise
+        except Exception:
+            await asyncio.to_thread(
+                service.mark_segment_outcome,
+                int(context["job_id"]),
+                str(context["lease_token"]),
+                outcome="uncertain",
+                reason="transport_outcome_unknown",
+            )
+            raise
+
+        outcome = self._customer_send_status(response)
+        if outcome == "succeeded":
+            await asyncio.to_thread(
+                service.mark_segment_outcome,
+                int(context["job_id"]),
+                str(context["lease_token"]),
+                outcome="succeeded",
+            )
+        elif outcome == "failed":
+            await asyncio.to_thread(
+                service.mark_segment_outcome,
+                int(context["job_id"]),
+                str(context["lease_token"]),
+                outcome="failed",
+                reason="platform_rejected",
+            )
+        else:
+            await asyncio.to_thread(
+                service.mark_segment_outcome,
+                int(context["job_id"]),
+                str(context["lease_token"]),
+                outcome="uncertain",
+                reason="ack_unknown",
+            )
+        return response
+
+    @staticmethod
+    def _customer_send_status(response) -> str:
+        """Map one correlated MessageSend response to a conservative delivery state."""
+        if not isinstance(response, dict):
+            return "ambiguous"
+        summary = XianyuLive._direct_frame_error_summary(response)
+        code = summary.get("code")
+        if str(code) == "200":
+            return "succeeded"
+        if code is not None:
+            return "failed"
+        return "ambiguous"
+
+    @staticmethod
+    def _chat_not_sent_reason(exc: Exception) -> str:
+        try:
+            from services.chat_send_scheduler import NotSent
+        except ImportError:
+            return ""
+        if not isinstance(exc, NotSent):
+            return ""
+        return str(getattr(exc, "reason", "") or str(exc) or "not_sent")
+
+    @staticmethod
+    def _ai_reply_delivery_retry_delay(attempts: int) -> float:
+        delays = (2.0, 4.0, 8.0)
+        index = max(0, min(int(attempts or 1) - 1, len(delays) - 1))
+        return delays[index]
+
+    async def _handle_ai_reply_delivery_not_sent(
+        self,
+        service: AIReplyDeliveryService,
+        job: dict,
+        *,
+        reason: str,
+        chat_id: str,
+    ) -> str:
+        """把明确未发送原因归类为等待、有限重试或永久终止。"""
+        current = await asyncio.to_thread(service.get_job, int(job["id"])) or job
+        submitted = int(current.get("submitted_count") or 0)
+        lease_token = str(job.get("lease_token") or "")
+        if submitted > 0:
+            # 前一分段已经成功或结果未知时，后续分段未发也不能整轮重试。
+            if str(current.get("state") or "") == "submitted":
+                await asyncio.to_thread(
+                    service.mark_partial,
+                    int(job["id"]),
+                    lease_token,
+                    reason=f"partial_{reason}",
+                )
+            return "terminal"
+
+        if reason == "session_requires_human_action":
+            await asyncio.to_thread(
+                service.defer,
+                int(job["id"]),
+                lease_token,
+                stage="waiting_login",
+                reason=reason,
+                next_attempt_at=0,
+                refund_attempt=True,
+            )
+            return "waiting"
+        if reason == "chat_paused":
+            remaining = pause_manager.get_remaining_pause_time(chat_id, self.cookie_id)
+            await asyncio.to_thread(
+                service.defer,
+                int(job["id"]),
+                lease_token,
+                stage="waiting_pause",
+                reason=reason,
+                next_attempt_at=time.time() + max(1, int(remaining or 0)) + 1,
+                refund_attempt=True,
+            )
+            return "waiting"
+        if reason == "conversation_generation_stale":
+            await asyncio.to_thread(
+                service.terminal,
+                int(job["id"]),
+                lease_token,
+                state="superseded",
+                stage="superseded",
+                reason="newer_generation",
+            )
+            return "terminal"
+        if reason in {
+            "account_disabled",
+            "auto_reply_disabled",
+            "quality_disabled",
+            "ai_disabled",
+            "item_unavailable",
+            "account_owner_changed",
+            "repair_rollout_disabled",
+        }:
+            await asyncio.to_thread(
+                service.terminal,
+                int(job["id"]),
+                lease_token,
+                state="disabled",
+                stage="disabled",
+                reason=reason,
+            )
+            return "terminal"
+        if reason == "delivery_lease_lost":
+            return "terminal" if str(current.get("state") or "") in NO_RETRY_STATES else "waiting"
+
+        delay = self._ai_reply_delivery_retry_delay(int(current.get("attempts") or 1))
+        await asyncio.to_thread(
+            service.retry,
+            int(job["id"]),
+            lease_token,
+            reason=reason or "not_sent",
+            delay_seconds=delay,
+        )
+        return "retry"
+
+    async def _run_claimed_ai_reply_delivery(
+        self,
+        job: dict,
+        *,
+        websocket,
+        send_user_name: str,
+        send_user_id: str,
+        send_message: str,
+        item_id: str,
+        chat_id: str,
+        msg_time: str,
+        image_refs=None,
+        order_id: str = None,
+        quality_event=None,
+    ) -> None:
+        """处理一个已领取任务；只有未提交阶段允许有限恢复。"""
+        from services.chat_send_scheduler import NotSent
+
+        service = AIReplyDeliveryService(db_manager)
+        event_id = str(getattr(quality_event, "event_id", "") or job.get("event_id") or "")
+        generation = int(getattr(quality_event, "generation", 0) or job.get("generation") or 0)
+        context = {
+            "job_id": int(job["id"]),
+            "lease_token": str(job.get("lease_token") or ""),
+            "event_id": event_id,
+            "generation": generation,
+            "generation_result": "not_attempted",
+            "workflow_complete": False,
+        }
+        self._active_ai_reply_deliveries[event_id] = context
+        self.last_ai_result = "delivery_started"
+        try:
+            await self._validate_ai_reply_delivery_send(
+                websocket=websocket,
+                chat_id=chat_id,
+                buyer_id=send_user_id,
+                item_id=item_id,
+                event_id=event_id,
+                generation=generation,
+                respect_pause=True,
+            )
+
+            await self._process_chat_message_reply(
+                {},
+                websocket,
+                send_user_name,
+                send_user_id,
+                send_message,
+                item_id,
+                chat_id,
+                msg_time,
+                image_refs,
+                order_id,
+                quality_event,
+            )
+
+            current = await asyncio.to_thread(service.get_job, int(job["id"]))
+            if not current:
+                raise NotSent("delivery_job_missing_after_processing")
+            state = str(current.get("state") or "")
+            submitted = int(current.get("submitted_count") or 0)
+            succeeded = int(current.get("succeeded_count") or 0)
+            uncertain = int(current.get("uncertain_count") or 0)
+            if state == "submitted" and submitted > 0 and succeeded == submitted and uncertain == 0:
+                if bool(context.get("workflow_complete")):
+                    await asyncio.to_thread(
+                        service.finish_success,
+                        int(job["id"]),
+                        str(job.get("lease_token") or ""),
+                    )
+                else:
+                    await asyncio.to_thread(
+                        service.mark_partial,
+                        int(job["id"]),
+                        str(job.get("lease_token") or ""),
+                        reason="workflow_incomplete_after_submit",
+                    )
+                return
+            if state in NO_RETRY_STATES:
+                return
+            if submitted > 0:
+                await asyncio.to_thread(
+                    service.mark_partial,
+                    int(job["id"]),
+                    str(job.get("lease_token") or ""),
+                    reason="partial_processing_end",
+                )
+                return
+
+            generation_result = str(context.get("generation_result") or "")
+            if generation_result.startswith(("provider_error:", "provider_empty")):
+                delay = self._ai_reply_delivery_retry_delay(int(current.get("attempts") or 1))
+                await asyncio.to_thread(
+                    service.retry,
+                    int(job["id"]),
+                    str(job.get("lease_token") or ""),
+                    reason="generation_failed",
+                    delay_seconds=delay,
+                )
+                raise NotSent("generation_failed")
+
+            await asyncio.to_thread(
+                service.terminal,
+                int(job["id"]),
+                str(job.get("lease_token") or ""),
+                state="cancelled",
+                stage="no_reply",
+                reason="no_customer_reply",
+            )
+        except asyncio.CancelledError:
+            current = await asyncio.to_thread(service.get_job, int(job["id"])) or job
+            if int(current.get("submitted_count") or 0) == 0:
+                await asyncio.to_thread(
+                    service.retry,
+                    int(job["id"]),
+                    str(job.get("lease_token") or ""),
+                    reason="processing_cancelled",
+                    delay_seconds=2.0,
+                )
+            elif (
+                bool(context.get("workflow_complete"))
+                and str(current.get("state") or "") == "submitted"
+                and int(current.get("succeeded_count") or 0) == int(current.get("submitted_count") or 0)
+                and int(current.get("uncertain_count") or 0) == 0
+            ):
+                await asyncio.to_thread(
+                    service.finish_success,
+                    int(job["id"]),
+                    str(job.get("lease_token") or ""),
+                    stage="cancelled_after_success",
+                )
+            elif str(current.get("state") or "") == "submitted":
+                await asyncio.to_thread(
+                    service.mark_partial,
+                    int(job["id"]),
+                    str(job.get("lease_token") or ""),
+                    reason="cancelled_after_partial",
+                )
+            raise
+        except Exception as exc:
+            not_sent_reason = self._chat_not_sent_reason(exc)
+            current = await asyncio.to_thread(service.get_job, int(job["id"])) or job
+            submitted = int(current.get("submitted_count") or 0)
+            if not_sent_reason:
+                disposition = await self._handle_ai_reply_delivery_not_sent(
+                    service,
+                    job,
+                    reason=not_sent_reason,
+                    chat_id=chat_id,
+                )
+                if disposition in {"retry", "waiting"}:
+                    raise
+                return
+            if submitted > 0:
+                if (
+                    bool(context.get("workflow_complete"))
+                    and str(current.get("state") or "") == "submitted"
+                    and int(current.get("succeeded_count") or 0) == submitted
+                    and int(current.get("uncertain_count") or 0) == 0
+                ):
+                    await asyncio.to_thread(
+                        service.finish_success,
+                        int(job["id"]),
+                        str(job.get("lease_token") or ""),
+                        stage="post_send_error",
+                    )
+                elif str(current.get("state") or "") == "submitted":
+                    await asyncio.to_thread(
+                        service.mark_partial,
+                        int(job["id"]),
+                        str(job.get("lease_token") or ""),
+                        reason="post_send_error",
+                    )
+                logger.warning(
+                    "【{}】回复后置处理异常，保留已提交投递证据: error_type={}",
+                    self.cookie_id,
+                    type(exc).__name__,
+                )
+                return
+
+            delay = self._ai_reply_delivery_retry_delay(int(current.get("attempts") or 1))
+            await asyncio.to_thread(
+                service.retry,
+                int(job["id"]),
+                str(job.get("lease_token") or ""),
+                reason="processing_error",
+                delay_seconds=delay,
+            )
+            raise NotSent("processing_error") from exc
+        finally:
+            if self._active_ai_reply_deliveries.get(event_id) is context:
+                self._active_ai_reply_deliveries.pop(event_id, None)
+
+    async def _run_chat_stability_send(
+        self,
+        *,
+        policy,
+        websocket,
+        chat_id: str,
+        send_callable,
+        respect_pause: bool = False,
+        buyer_id: str = "",
+        item_id: str = "",
+        quality_event_id: str = "",
+        quality_generation: int = 0,
+    ):
+        """Queue one customer MessageSend; protocol ACK remains owned by XianyuLive."""
+        from services.chat_send_scheduler import NotSent, get_chat_send_scheduler
+
+        def validate_sync_state():
+            if (
+                websocket is None
+                or getattr(websocket, "closed", False)
+                or getattr(self, "ws", None) is not websocket
+            ):
+                raise NotSent("connection_changed")
+
+            try:
+                current_owner = int(db_manager.get_cookie_user_id(self.cookie_id) or 0)
+                expected_owner = int(getattr(self, "user_id", 0) or 0)
+            except (TypeError, ValueError):
+                current_owner = 0
+                expected_owner = 0
+            if current_owner <= 0 or current_owner != expected_owner:
+                raise NotSent("account_owner_changed")
+            if not db_manager.get_cookie_status(self.cookie_id):
+                raise NotSent("account_disabled")
+
+            refresh_status = db_manager.get_account_session_refresh(self.cookie_id) or {}
+            if self._session_refresh_blocks_listener(refresh_status):
+                raise NotSent("session_requires_human_action")
+
+            if respect_pause and pause_manager.is_chat_paused(chat_id, self.cookie_id):
+                raise NotSent("chat_paused")
+
+            if self._chat_stability_policy() is None:
+                raise NotSent("stability_rollout_disabled")
+
+        async def validate_callable():
+            validate_sync_state()
+
+            if quality_event_id and int(quality_generation or 0) > 0:
+                is_current = await asyncio.to_thread(
+                    AIConversationStateService(db_manager).is_current,
+                    cookie_id=self.cookie_id,
+                    chat_id=chat_id,
+                    buyer_id=buyer_id,
+                    item_id=item_id,
+                    event_id=quality_event_id,
+                    generation=int(quality_generation),
+                )
+                if not is_current:
+                    raise NotSent("conversation_generation_stale")
+
+            # The generation check may await. Re-read every mutable gate immediately
+            # before scheduler.run starts the irreversible MessageSend.
+            validate_sync_state()
+
+        return await get_chat_send_scheduler().run(
+            account_key=(getattr(self, "user_id", None), self.cookie_id),
+            chat_id=str(chat_id or ""),
+            send_callable=send_callable,
+            validate_callable=validate_callable,
+            policy=policy,
+        )
+
+    async def _mark_quality_send_started_ambiguous(
+        self,
+        *,
+        chat_id: str,
+        buyer_id: str,
+        item_id: str,
+        event_id: str,
+    ) -> str:
+        """Persist send-start uncertainty before the first MessageSend can leave."""
+        normalized_event_id = str(event_id or "").strip()
+        if not normalized_event_id:
+            return "not_applicable"
+
+        def mark_started() -> str:
+            with db_manager.lock, db_manager.conn:
+                row = db_manager.conn.execute(
+                    "SELECT id,delivery_state FROM ai_conversations "
+                    "WHERE cookie_id=? AND chat_id=? AND user_id=? AND item_id=? "
+                    "AND role IN ('assistant','assistant_generated') AND reply_to_id=? "
+                    "ORDER BY id DESC LIMIT 1",
+                    (
+                        str(self.cookie_id),
+                        str(chat_id or ""),
+                        str(buyer_id or ""),
+                        str(item_id or ""),
+                        normalized_event_id,
+                    ),
+                ).fetchone()
+                if not row:
+                    return "missing"
+                state = str(row[1] or "").strip().lower()
+                if state in {"succeeded", "ambiguous"}:
+                    return "already_submitted"
+                if state not in {"draft", "pending"}:
+                    return "not_pending"
+                cursor = db_manager.conn.execute(
+                    "UPDATE ai_conversations SET delivery_state='ambiguous' "
+                    "WHERE id=? AND delivery_state IN ('draft','pending')",
+                    (int(row[0]),),
+                )
+                return "marked" if cursor.rowcount == 1 else "raced"
+
+        try:
+            return await asyncio.to_thread(mark_started)
+        except Exception as exc:
+            logger.warning(
+                "【{}】发送前持久状态标记失败，取消本次发送: error_type={}",
+                self.cookie_id,
+                type(exc).__name__,
+            )
+            return "error"
+
+    def _token_refresh_requires_reconnect(self, previous_token, new_token) -> bool:
+        """Keep legacy reconnect semantics unless the stability policy is explicitly enabled."""
+        if not new_token:
+            return False
+        if self._chat_stability_policy() is None:
+            return True
+        return not previous_token or str(previous_token) != str(new_token)
+
     async def refresh_token(self, captcha_retry_count: int = 0):
         """Probe the real message token without starting an official browser."""
         from db_manager import db_manager
@@ -2412,12 +3234,26 @@ class XianyuLive:
             logger.info(f"【{self.cookie_id}】开始探测消息 Token")
             device_id = str(getattr(self, "device_id", "") or "").strip()
             account_proxy = db_manager.get_account_proxy_config(self.cookie_id)
-            probe = await probe_message_session_async(
-                self.cookies_str,
-                self.browser_user_agent,
-                proxy=account_proxy,
-                **({"device_id": device_id} if device_id else {}),
-            )
+            if self._chat_stability_policy() is not None:
+                from services.session_probe_coordinator import coalesce_session_probe
+
+                probe_context = {"proxy": account_proxy}
+                if device_id:
+                    probe_context["device_id"] = device_id
+                probe = await coalesce_session_probe(
+                    scope=(account_user_id, self.cookie_id, cookie_revision),
+                    cookie_string=self.cookies_str,
+                    user_agent=self.browser_user_agent,
+                    context=probe_context,
+                    probe=probe_message_session_async,
+                )
+            else:
+                probe = await probe_message_session_async(
+                    self.cookies_str,
+                    self.browser_user_agent,
+                    proxy=account_proxy,
+                    **({"device_id": device_id} if device_id else {}),
+                )
             if not probe.succeeded:
                 if probe.status in {PROBE_EXPIRED, PROBE_VERIFICATION_REQUIRED}:
                     trigger = (
@@ -2667,8 +3503,16 @@ class XianyuLive:
         access_token: str = "",
         expected_revision: int = None,
         expected_xianyu_unb: str = "",
+        preflight_ws: bool = False,
     ) -> bool:
-        """Atomically persist a validated identity and install one new listener."""
+        """Atomically persist a validated identity and install one new listener.
+
+        preflight_ws=True 时启用交接门禁：先用候选会话真实换发消息 Token 并
+        完成一次 WebSocket /reg 注册演练，演练不过就保留现有监听、只记一次
+        可重试失败——用于 L3 免密续签这类「当前会话仍健康」的换发场景，
+        防止拿未验证的新会话冲掉健康监听（2026-08-30 小梅掉线事故的机理）。
+        死会话恢复路径不要启用，避免演练误拦仅剩的复活机会。
+        """
         from cookie_manager import manager as cookie_manager
         from db_manager import db_manager
 
@@ -2725,6 +3569,28 @@ class XianyuLive:
                 return False
             merged = dict(old_cookies)
             merged.update(incoming)
+            # 换代剔除旧会话残留：incoming 换发了新 cookie2（与旧 cookie2 不同）时，
+            # old 里那些「与旧 cookie2 绑定、incoming 未随之提供」的会话一致性残留
+            # （csg/siv20/... 档案未轮换）会和新 cookie2 拼在同一罐里，被 mtop 判
+            # Session过期（小梅 session_expired 根因）。换代已发生就把它们弃掉，只保留
+            # incoming 亲自带来的同名值；incoming 没换 cookie2 则保持原合并语义不动。
+            incoming_cookie2 = str(incoming.get("cookie2") or "").strip()
+            old_cookie2 = str(old_cookies.get("cookie2") or "").strip()
+            if incoming_cookie2 and incoming_cookie2 != old_cookie2:
+                stripped = [
+                    name
+                    for name in list(merged)
+                    if name.lower() in SESSION_BOUND_RESIDUE_COOKIE_NAMES
+                    and name not in incoming
+                ]
+                for name in stripped:
+                    merged.pop(name, None)
+                if stripped:
+                    logger.info(
+                        f"【{self.cookie_id}】换发新会话已换代 cookie2，"
+                        f"剔除 {len(stripped)} 个旧会话绑定残留避免污染: "
+                        f"{','.join(sorted(stripped))}"
+                    )
             expected_unb = stored_unb
             merged_unb = str(merged.get("unb") or "").strip()
             if not merged_unb or merged_unb != expected_unb:
@@ -2743,6 +3609,36 @@ class XianyuLive:
                 f"【{self.cookie_id}】合并刷新 Cookie 失败: {type(exc).__name__}"
             )
             return False
+
+        preflight_token = ""
+        preflight_device_id = ""
+        if preflight_ws:
+            guard = await self._preflight_candidate_session(
+                merged_cookie_string,
+                effective_user_agent,
+                expected_unb=stored_unb,
+            )
+            if not guard.get("ok"):
+                error_code = str(guard.get("code") or "handover_preflight_failed")
+                logger.warning(
+                    f"【{self.cookie_id}】换发会话未通过交接门禁（{error_code}），"
+                    "已保留现有会话"
+                )
+                await asyncio.to_thread(
+                    db_manager.update_account_session_refresh,
+                    self.cookie_id,
+                    state="failed",
+                    trigger="免密续签交接门禁",
+                    message="换发的新会话未通过建连验证，已保留现有会话",
+                    error_code=error_code,
+                )
+                return False
+            preflight_token = str(guard.get("access_token") or "")
+            preflight_device_id = str(guard.get("device_id") or "")
+            guarded_cookie_string = str(guard.get("cookie_string") or "")
+            if guarded_cookie_string:
+                merged_cookie_string = guarded_cookie_string
+                merged = trans_cookies(merged_cookie_string)
 
         cas_result = await asyncio.to_thread(
             db_manager.compare_and_swap_cookie_session,
@@ -2776,14 +3672,22 @@ class XianyuLive:
         committed_revision = int(cas_result["cookie_revision"])
 
         handoff_time = time.time()
+        handoff_token = preflight_token or access_token or self.current_token
         runtime_state = {
-            "current_token": access_token or self.current_token,
-            "last_token_refresh_time": handoff_time if access_token else self.last_token_refresh_time,
+            "current_token": handoff_token,
+            "last_token_refresh_time": (
+                handoff_time
+                if (preflight_token or access_token)
+                else self.last_token_refresh_time
+            ),
             "browser_user_agent": effective_user_agent,
             "cookie_refresh_anchor": handoff_time,
             "item_sync_anchor": handoff_time,
             # L3 保活节奏跨交接延续：保活自己触发的重启不得把周期清零
             "last_l3_keepalive_time": getattr(self, "last_l3_keepalive_time", 0),
+            # 交接铁律：token 与 device_id 成对旅行，否则新监听 /reg 必 401
+            "device_id": preflight_device_id
+            or str(getattr(self, "device_id", "") or ""),
         }
         try:
             replacement = await cookie_manager.replace_cookie(
@@ -2820,11 +3724,147 @@ class XianyuLive:
         self.cookies_str = merged_cookie_string
         self.cookies = merged
         self.browser_user_agent = effective_user_agent
-        if access_token:
-            self.current_token = access_token
+        if preflight_token or access_token:
+            self.current_token = handoff_token
             self.last_token_refresh_time = handoff_time
         logger.info(f"【{self.cookie_id}】Cookie、浏览器标识和监听已完成单次交接")
         return True
+
+    async def _preflight_candidate_session(
+        self,
+        cookie_string: str,
+        user_agent: str,
+        *,
+        expected_unb: str,
+    ) -> dict:
+        """交接门禁：候选会话必须先证明「能签发消息 Token + 能完成 WS 注册」。
+
+        小梅事故（2026-08-30 14:18）的机理是把未验证的换发会话直接交接，
+        新监听 /reg 401 后把原本健康的旧会话一并冲掉。这里用即将交接的
+        (cookie jar, token, device_id) 三元组做一次真实注册演练：门禁专用
+        全新 device_id，不触碰现有监听的设备身份；演练只读候选会话，任何
+        失败都不改动现有监听与账号状态（如何记录由调用方决定）。
+        """
+        from db_manager import db_manager
+
+        guard_device_id = generate_device_id(self.myid)
+        try:
+            account_proxy = await asyncio.to_thread(
+                db_manager.get_account_proxy_config, self.cookie_id
+            )
+        except Exception:
+            account_proxy = None
+        try:
+            probe = await probe_message_session_async(
+                cookie_string,
+                user_agent,
+                proxy=account_proxy,
+                device_id=guard_device_id,
+            )
+        except Exception as exc:
+            return {
+                "ok": False,
+                "code": f"handover_preflight_probe_error:{type(exc).__name__}",
+            }
+        if not probe.succeeded:
+            detail = str(probe.error_code or probe.status or "probe_failed")
+            return {
+                "ok": False,
+                "code": f"handover_preflight_probe_failed:{detail}",
+            }
+        probe_unb = str((probe.cookies or {}).get("unb") or "").strip()
+        if probe_unb != str(expected_unb or "").strip():
+            return {"ok": False, "code": "handover_preflight_identity_mismatch"}
+        final_cookie_string = (
+            probe_cookies_to_string(probe.cookies) if probe.cookies else cookie_string
+        )
+        registered, register_code = await self._preflight_ws_registration(
+            final_cookie_string,
+            probe.access_token,
+            guard_device_id,
+            user_agent,
+        )
+        if not registered:
+            return {
+                "ok": False,
+                "code": register_code or "handover_preflight_reg_failed",
+            }
+        return {
+            "ok": True,
+            "code": "",
+            "access_token": probe.access_token,
+            "device_id": guard_device_id,
+            "cookie_string": final_cookie_string,
+        }
+
+    async def _preflight_ws_registration(
+        self,
+        cookie_string: str,
+        access_token: str,
+        device_id: str,
+        user_agent: str,
+        timeout: float = 15.0,
+    ):
+        """用候选会话开一条临时 WebSocket 真实发送 /reg，验证 token/did 配对可注册。
+
+        与 init() 的注册报文完全同构；按 mid 对账应答帧，读到结论立即关闭
+        连接，成功与否都不留副作用。返回 (ok, error_code)。
+        """
+        headers = WEBSOCKET_HEADERS.copy()
+        headers["Cookie"] = cookie_string
+        for header_name in list(headers):
+            if header_name.lower() == "user-agent":
+                headers.pop(header_name, None)
+        headers["User-Agent"] = user_agent
+        register_mid = generate_mid()
+        register_frame = {
+            "lwp": "/reg",
+            "headers": {
+                "cache-header": "app-key token ua wv",
+                "app-key": APP_CONFIG.get("app_key"),
+                "token": access_token,
+                "ua": user_agent,
+                "dt": "j",
+                "wv": "im:3,au:3,sy:6",
+                "sync": "0,0;0;0;",
+                "did": device_id,
+                "mid": register_mid,
+            },
+        }
+        try:
+            async with await self._create_websocket_connection(headers) as websocket:
+                await websocket.send(json.dumps(register_frame))
+                deadline = time.time() + max(1.0, float(timeout))
+                while True:
+                    remaining = deadline - time.time()
+                    if remaining <= 0:
+                        return False, "handover_preflight_reg_timeout"
+                    try:
+                        raw = await asyncio.wait_for(
+                            websocket.recv(), timeout=remaining
+                        )
+                    except asyncio.TimeoutError:
+                        return False, "handover_preflight_reg_timeout"
+                    try:
+                        payload = json.loads(raw)
+                    except (TypeError, ValueError):
+                        continue
+                    if not isinstance(payload, dict):
+                        continue
+                    payload_headers = payload.get("headers")
+                    if not isinstance(payload_headers, dict):
+                        continue
+                    payload_mid = str(payload_headers.get("mid") or "").strip()
+                    if payload_mid != register_mid:
+                        continue
+                    code = payload.get("code")
+                    if code in (None, 200, "200"):
+                        return True, ""
+                    return False, f"handover_preflight_reg_code_{code}"
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            return False, f"handover_preflight_reg_error:{type(exc).__name__}"
 
     async def update_config_cookies(self):
         """更新数据库中的cookies（不会覆盖账号密码等其他字段）"""
@@ -4456,10 +5496,32 @@ class XianyuLive:
             logger.error(f"获取默认回复失败: {self._safe_str(e)}")
             return None
 
+    @staticmethod
+    def _canonical_support_keyword_reply(send_message: str) -> str:
+        normalized_message = re.sub(r'\s+', '', str(send_message or '')).lower()
+        if (
+            re.search(r'额度在哪|点数在哪|余额在哪|使用和计费', normalized_message)
+            or (re.search(r'哪里看|在哪里看', normalized_message)
+                and re.search(r'额度|点数|余额', normalized_message))
+        ):
+            return '桌面端左下角点头像，进入设置→使用和计费→点数余额查看，常见额度为250、500、1000。'
+        if re.search(r'什么版本|哪个版本|版本要求|能不能用|可以用吗', normalized_message):
+            return '只要不是团队版、企业版或免费版，付费个人订阅即可。'
+        return None
+
     async def get_keyword_reply(self, send_user_name: str, send_user_id: str, send_message: str, item_id: str = None) -> str:
         """获取关键词匹配回复（支持商品ID优先匹配和图片类型）"""
         try:
             from db_manager import db_manager
+            from ai_reply_engine import ai_reply_engine
+            default_reply = db_manager.get_default_reply(self.cookie_id) or {}
+            force_default = bool(default_reply.get('enabled')) and not ai_reply_engine.is_ai_enabled(self.cookie_id)
+            quality_on = (conversation_quality_mode(self.cookie_id) == 'on'
+                          and ai_reply_engine.is_ai_enabled(self.cookie_id))
+            if not force_default and not quality_on:
+                canonical = self._canonical_support_keyword_reply(send_message)
+                if canonical:
+                    return canonical
 
             # 获取当前账号的关键词列表（包含类型信息）
             keywords = db_manager.get_keywords_with_type(self.cookie_id)
@@ -4505,6 +5567,11 @@ class XianyuLive:
                                 logger.error(f"关键词回复变量替换失败: {self._safe_str(format_error)}")
                                 # 如果变量替换失败，返回原始内容
                                 return reply
+
+            # 会话质量正式模式只消费当前商品知识。全店通用关键词保留给旧路径，
+            # 避免把其他商品/历史团队话术带进当前商品回复。
+            if quality_on:
+                return None
 
             # 2. 如果商品ID匹配失败或没有商品ID，匹配没有商品ID的通用关键词
             for keyword_data in keywords:
@@ -4783,7 +5850,8 @@ class XianyuLive:
             )
 
     async def _mark_ai_reply_delivery(self, chat_id: str, item_id: str,
-                                      content: str, delivery_state: str):
+                                      content: str, delivery_state: str,
+                                      reply_to_id: str = None):
         try:
             from ai_reply_engine import ai_reply_engine
 
@@ -4794,6 +5862,7 @@ class XianyuLive:
                 item_id=item_id,
                 delivery_state=delivery_state,
                 content=content,
+                reply_to_id=reply_to_id,
             )
             if not marked:
                 logger.warning(f"【{self.cookie_id}】未找到对应AI草稿记录")
@@ -4822,7 +5891,7 @@ class XianyuLive:
                     ai_reply_engine, chat_id, item_id, send_user_id,
                     order_id=order_id, order_scope=order_scope,
                 )
-                if resolved_order_id:
+                if resolved_order_id and conversation_quality_mode(self.cookie_id) == 'off':
                     await asyncio.to_thread(
                         ai_reply_engine.save_conversation,
                         chat_id=chat_id,
@@ -4840,6 +5909,7 @@ class XianyuLive:
                         source = {
                             'AI': 'assistant_generated',
                             '关键词': 'keyword',
+                            'FAQ': 'keyword',
                             '默认': 'system',
                         }.get(reply_source, 'system')
                         await asyncio.to_thread(
@@ -4919,17 +5989,109 @@ class XianyuLive:
 
         self._create_tracked_task(run_shadow())
 
+    # FAQ 直答：已发布条目按账号缓存 60 秒，避免每条消息都查库。
+    FAQ_PUBLISHED_CACHE_SECONDS = 60
+
+    async def _get_published_faq_entries(self) -> list:
+        cache = getattr(self, '_faq_published_cache', None)
+        now = time.time()
+        if cache and cache.get('expires_at', 0) > now:
+            return cache.get('entries') or []
+        from db_manager import db_manager
+        entries = await asyncio.to_thread(db_manager.get_published_ai_faq_entries, self.cookie_id)
+        self._faq_published_cache = {'expires_at': now + self.FAQ_PUBLISHED_CACHE_SECONDS, 'entries': entries or []}
+        return entries or []
+
+    async def _resolve_faq_trade_stage(self, send_user_id: str, item_id: str, chat_id: str,
+                                       order_id: str = None, order_scope: str = None):
+        """只读求当前交易阶段：resolve_order_scope → _get_verified_order_summary → resolve_trade_stage；失败返回 None。"""
+        try:
+            from ai_reply_engine import ai_reply_engine
+
+            def _resolve():
+                scope_info = ai_reply_engine.resolve_order_scope(
+                    chat_id, self.cookie_id, item_id,
+                    order_id=order_id, order_scope=order_scope,
+                    user_id=send_user_id,
+                )
+                scope = scope_info.get('scope') or 'legacy'
+                resolved_order_id = scope_info.get('order_id') or ''
+                summary = ''
+                if scope in {'exact', 'unique'} and resolved_order_id:
+                    summary = ai_reply_engine._get_verified_order_summary(
+                        scope, resolved_order_id, self.cookie_id, item_id, send_user_id,
+                    )
+                return ai_reply_engine.resolve_trade_stage(scope, summary)
+
+            return await asyncio.to_thread(_resolve)
+        except Exception as e:
+            logger.debug(f"【{self.cookie_id}】FAQ 阶段判定失败，按无阶段处理: {type(e).__name__}")
+            return None
+
+    async def get_faq_reply(self, send_user_id: str, send_message: str, item_id: str, chat_id: str,
+                            order_id: str = None, order_scope: str = None):
+        """FAQ 直答：读已发布条目 → 匹配 → 按阶段选答 → 命中计数。
+
+        返回 None 表示没有已发布条目或没匹配上（分发链路行为与今天相同）；
+        否则返回 {'reply': 直答文本或 None, 'hint': 0.5–0.75 区间的 faq_hint 或 None, 'entry_id', 'score', 'reason'}。
+        """
+        try:
+            from ai_reply_engine import ai_reply_engine
+            entries = await self._get_published_faq_entries()
+            entries = ConversationReplyCoordinator.scoped_faq_entries(
+                entries,
+                item_id,
+                include_global=(conversation_quality_mode(self.cookie_id) != 'on'
+                                or not ai_reply_engine.is_ai_enabled(self.cookie_id)),
+            )
+            if not entries:
+                return None
+            from faq_matcher import decide
+
+            stage = await self._resolve_faq_trade_stage(
+                send_user_id, item_id, chat_id, order_id=order_id, order_scope=order_scope,
+            )
+            decision = decide(send_message, entries, stage)
+            if decision.match is None:
+                return None
+            entry_id = decision.match.entry.get('id')
+            if decision.reply:
+                from db_manager import db_manager
+                await asyncio.to_thread(db_manager.increment_ai_faq_hit, self.cookie_id, entry_id)
+                logger.info(
+                    f"【{self.cookie_id}】FAQ 直答命中: entry={entry_id} score={decision.match.score:.3f} "
+                    f"mode={decision.match.mode} stage={stage or '-'} answer_stage={decision.extras.get('answer_stage')}"
+                )
+            else:
+                logger.info(
+                    f"【{self.cookie_id}】FAQ 未直答({decision.reason}): entry={entry_id} "
+                    f"score={decision.match.score:.3f} stage={stage or '-'} hint={'yes' if decision.hint else 'no'}"
+                )
+            return {
+                'reply': decision.reply,
+                'hint': decision.hint,
+                'entry_id': entry_id,
+                'score': decision.match.score,
+                'reason': decision.reason,
+            }
+        except Exception as e:
+            logger.error(f"【{self.cookie_id}】FAQ 匹配失败，回退既有链路: {type(e).__name__}")
+            return None
+
     async def get_ai_reply(self, send_user_name: str, send_user_id: str, send_message: str, item_id: str, chat_id: str,
-                           image_refs=None, order_id: str = None, order_scope: str = None):
-        """获取AI回复"""
+                           image_refs=None, order_id: str = None, order_scope: str = None, faq_hint=None,
+                           event_id: str = None, generation: int = 0, metadata=None):
+        """获取AI回复；faq_hint 只在 FAQ 匹配落在 0.5–0.75 区间时由分发段传入，透传给提示词 v2。"""
         self.last_ai_attempt_at = time.time()
         self.last_ai_result = "started"
+        self._record_ai_reply_delivery_generation_result(event_id or "", generation, "started")
         try:
             from ai_reply_engine import ai_reply_engine
 
             # 检查是否启用AI回复
             if not ai_reply_engine.is_ai_enabled(self.cookie_id):
                 self.last_ai_result = "disabled"
+                self._record_ai_reply_delivery_generation_result(event_id or "", generation, "disabled")
                 logger.warning(f"账号 {self.cookie_id} 未启用AI回复")
                 return None
 
@@ -4951,23 +6113,58 @@ class XianyuLive:
                 "item_id": item_id,
                 "skip_wait": True,
             }
+            if order_id:
+                ai_kwargs["order_id"] = order_id
+            if order_scope:
+                ai_kwargs["order_scope"] = order_scope
             if image_refs:
                 ai_kwargs["image_refs"] = image_refs
+            if faq_hint:
+                ai_kwargs["faq_hint"] = faq_hint
+            if event_id:
+                ai_kwargs["event_id"] = event_id
+                ai_kwargs["reply_to_id"] = event_id
+                quality_metadata = {
+                    **(metadata or {}),
+                    "generation": int(generation or 0),
+                    "buyer_id": send_user_id,
+                }
+                try:
+                    quality_profile = db_manager.get_ai_item_knowledge_profile(self.cookie_id, item_id) or {}
+                    quality_metadata["knowledge_version"] = int(
+                        quality_profile.get("published_version") or 0
+                    )
+                    quality_metadata["knowledge_source"] = (
+                        "published" if quality_profile.get("published") else "none"
+                    )
+                except Exception:
+                    quality_metadata["knowledge_version"] = 0
+                    quality_metadata["knowledge_source"] = "unknown"
+                ai_kwargs["metadata"] = quality_metadata
             reply = await ai_reply_engine.generate_reply_async(**ai_kwargs)
 
             if reply:
                 self.last_ai_result = "generated"
+                self._record_ai_reply_delivery_generation_result(event_id or "", generation, "generated")
                 logger.info(
                     f"【{self.cookie_id}】AI回复生成成功: length={len(reply)}"
                 )
                 return reply
             else:
                 self.last_ai_result = "provider_empty"
+                self._record_ai_reply_delivery_generation_result(event_id or "", generation, "provider_empty")
                 logger.warning(f"AI回复生成失败")
                 return None
 
         except Exception as e:
+            from services.ai_turn_budget import AITurnUnavailable
+            if isinstance(e, AITurnUnavailable):
+                self.last_ai_result = f"generation_unavailable:{e.reason}"
+                raise
             self.last_ai_result = f"provider_error:{type(e).__name__}"
+            self._record_ai_reply_delivery_generation_result(
+                event_id or "", generation, self.last_ai_result,
+            )
             logger.error(f"获取AI回复失败: {self._safe_str(e)}")
             return None
 
@@ -5943,6 +7140,24 @@ class XianyuLive:
 
             logger.info(f"开始自动发货检查: 商品ID={item_id}")
 
+            # 先读取租户归属和卖家显式选择。精确绑定不依赖可选详情接口，
+            # 关闭、邀请或失效绑定也不能为了关键词匹配再去补抓商品资料。
+            rule_owner_user_id = database.get_cookie_user_id(self.cookie_id)
+            if rule_owner_user_id is None:
+                logger.warning("自动发货账号归属不可用，已停止交付")
+                return None
+            binding_status = database.get_item_delivery_binding_status(
+                self.cookie_id, item_id, rule_owner_user_id,
+            )
+            if binding_status is None:
+                if fulfillment_attempt_id is not None:
+                    database.mark_fulfillment_manual_review(
+                        int(fulfillment_attempt_id), "delivery_binding_state_unavailable",
+                    )
+                logger.warning("商品发货模式状态不可用，已停止自动交付")
+                return None
+            binding_explicit = bool(binding_status.get("binding_explicit"))
+
             # 获取商品详细信息
             item_info = None
             search_text = item_title  # 默认使用传入的标题
@@ -5958,7 +7173,7 @@ class XianyuLive:
                         item_detail_db = db_item_info.get('item_detail', '') or ''
 
                         # 如果数据库中没有详情，尝试自动获取
-                        if not item_detail_db.strip():
+                        if not binding_explicit and not item_detail_db.strip():
                             from config import config
                             auto_fetch_config = config.get('ITEM_DETAIL', {}).get('auto_fetch', {})
 
@@ -6026,29 +7241,9 @@ class XianyuLive:
                     return None
                 logger.info("使用当前账号已同步的订单规格快照匹配发货规则")
 
-            # 发货规则匹配必须限定在当前账号归属用户内，防止命中其他租户的规则
-            rule_owner_user_id = database.get_cookie_user_id(self.cookie_id)
-            if rule_owner_user_id is None:
-                logger.warning(f"账号 {self.cookie_id} 未找到归属用户，跳过自动发货")
-                return None
-
             # 关键词只属于从未选择过发货模式的旧商品。任何显式选择一旦
             # 失效都必须失败关闭，不能换成标题碰巧命中的另一个资源。
             delivery_rules = []
-            binding_status = database.get_item_delivery_binding_status(
-                self.cookie_id,
-                item_id,
-                rule_owner_user_id,
-            )
-            if binding_status is None:
-                if fulfillment_attempt_id is not None:
-                    database.mark_fulfillment_manual_review(
-                        int(fulfillment_attempt_id),
-                        "delivery_binding_state_unavailable",
-                    )
-                logger.warning("商品发货模式状态不可用，已停止自动交付")
-                return None
-            binding_explicit = bool(binding_status.get("binding_explicit"))
             if binding_explicit:
                 resource_status = str(
                     binding_status.get("status")
@@ -6739,6 +7934,7 @@ class XianyuLive:
         last_mid = ""
         final_status = "succeeded"
         reason = ""
+        stability_policy = self._chat_stability_policy()
         try:
             for value in payloads:
                 if value.startswith("__IMAGE_SEND__"):
@@ -6786,19 +7982,35 @@ class XianyuLive:
                 headers = response.get("headers")
                 if isinstance(headers, dict):
                     last_mid = str(headers.get("mid") or "")[:128]
-                summary = self._direct_frame_error_summary(response)
-                code = summary.get("code")
-                if code not in (None, "200"):
-                    final_status = "ambiguous" if sent_count else "failed"
-                    reason = "resend_rejected"
-                    break
+                if stability_policy is not None:
+                    delivery_status = self._customer_send_status(response)
+                    if delivery_status != "succeeded":
+                        final_status = (
+                            "ambiguous"
+                            if sent_count or delivery_status == "ambiguous"
+                            else "failed"
+                        )
+                        reason = f"resend_{delivery_status}"
+                        break
+                else:
+                    summary = self._direct_frame_error_summary(response)
+                    code = summary.get("code")
+                    if code not in (None, "200"):
+                        final_status = "ambiguous" if sent_count else "failed"
+                        reason = "resend_rejected"
+                        break
                 sent_count += 1
         except DirectMessageNotSubmitted:
             final_status = "ambiguous" if sent_count else "failed"
             reason = "resend_not_submitted"
-        except Exception:
-            final_status = "ambiguous"
-            reason = "resend_outcome_unknown"
+        except Exception as exc:
+            not_sent_reason = self._chat_not_sent_reason(exc)
+            if not_sent_reason:
+                final_status = "ambiguous" if sent_count else "failed"
+                reason = f"resend_not_sent:{not_sent_reason}"
+            else:
+                final_status = "ambiguous"
+                reason = "resend_outcome_unknown"
 
         if sent_count != len(payloads) and final_status == "succeeded":
             final_status = "ambiguous"
@@ -7073,8 +8285,18 @@ class XianyuLive:
                     current_time = time.time()
                     if current_time - self.last_token_refresh_time >= self.token_refresh_interval:
                         logger.info("Token即将过期，准备刷新...")
+                        previous_token = self.current_token
                         new_token = await self.refresh_token()
                         if new_token:
+                            if not self._token_refresh_requires_reconnect(
+                                previous_token,
+                                new_token,
+                            ):
+                                logger.info(
+                                    f"【{self.cookie_id}】消息 Token 未变化，保持现有WebSocket连接"
+                                )
+                                await self._interruptible_sleep(60)
+                                continue
                             logger.info(f"【{self.cookie_id}】Token刷新成功，将关闭WebSocket以使用新Token重连")
 
                             # Token刷新成功后，需要关闭WebSocket连接，让它用新Token重新连接
@@ -7540,7 +8762,20 @@ class XianyuLive:
                 return {}
         return {}
 
-    async def send_msg(self, ws, cid, toid, text, wait_for_response=False):
+    async def send_msg(
+        self,
+        ws,
+        cid,
+        toid,
+        text,
+        wait_for_response=False,
+        *,
+        respect_pause=False,
+        item_id="",
+        quality_event_id="",
+        quality_generation=0,
+    ):
+        text = self._sanitize_customer_reply(text)
         text = {
             "contentType": 1,
             "text": {
@@ -7577,8 +8812,86 @@ class XianyuLive:
                         f"{self.myid}@goofish"
                     ]
                 }
-            ]
+        ]
+        stability_policy = self._chat_stability_policy()
+        from services.ai_reply_recovery_runtime import active_reply_context, send_durable_message
+        recovery_context = active_reply_context(self, cid, toid, item_id, quality_event_id)
+        if recovery_context is not None:
+            return await send_durable_message(
+                self, recovery_context, ws, body, policy=stability_policy,
+                respect_pause=bool(respect_pause),
+            )
+        delivery_active = self._delivery_context(
+            str(quality_event_id or ""),
+            int(quality_generation or 0),
+        ) is not None
+        if stability_policy is not None:
+            async def send_with_ack():
+                if delivery_active:
+                    return await self._request_customer_send_with_delivery(
+                        websocket=ws,
+                        body=body,
+                        chat_id=str(cid or ""),
+                        buyer_id=str(toid or ""),
+                        item_id=str(item_id or ""),
+                        event_id=str(quality_event_id or ""),
+                        generation=int(quality_generation or 0),
+                        respect_pause=bool(respect_pause),
+                    )
+                if quality_event_id:
+                    marker_state = await self._mark_quality_send_started_ambiguous(
+                        chat_id=cid,
+                        buyer_id=toid,
+                        item_id=item_id,
+                        event_id=quality_event_id,
+                    )
+                    if marker_state == "already_submitted":
+                        raise CustomerMessageOutcomeUnknown("previous message submission already recorded")
+                    if marker_state != "marked":
+                        from services.chat_send_scheduler import NotSent
+
+                        raise NotSent(f"durable_send_marker_{marker_state}")
+                return await self._request_lwp_response(
+                    ws,
+                    "/r/MessageSend/sendByReceiverScope",
+                    body=body,
+                    timeout=10,
+                )
+
+            response = await self._run_chat_stability_send(
+                policy=stability_policy,
+                websocket=ws,
+                chat_id=cid,
+                send_callable=send_with_ack,
+                respect_pause=bool(respect_pause),
+                buyer_id=str(toid or ""),
+                item_id=str(item_id or ""),
+                quality_event_id=str(quality_event_id or ""),
+                quality_generation=int(quality_generation or 0),
+            )
+            if self._customer_send_status(response) == "ambiguous":
+                raise CustomerMessageOutcomeUnknown(
+                    "message send acknowledgement outcome unknown"
+                )
+            return response
+
         if wait_for_response:
+            if delivery_active:
+                response = await self._request_customer_send_with_delivery(
+                    websocket=ws,
+                    body=body,
+                    chat_id=str(cid or ""),
+                    buyer_id=str(toid or ""),
+                    item_id=str(item_id or ""),
+                    event_id=str(quality_event_id or ""),
+                    generation=int(quality_generation or 0),
+                    respect_pause=bool(respect_pause),
+                )
+                if self._customer_send_status(response) == "ambiguous":
+                    raise CustomerMessageOutcomeUnknown(
+                        "message send acknowledgement outcome unknown"
+                    )
+                return response
             return await self._request_lwp_response(
                 ws,
                 "/r/MessageSend/sendByReceiverScope",
@@ -7812,6 +9125,108 @@ class XianyuLive:
         except Exception as e:
             logger.error(f"处理心跳响应出错: {self._safe_str(e)}")
         return False
+
+    async def ai_reply_delivery_recovery_loop(self):
+        """单 listener 的有界回复恢复循环；只领取确认尚未提交的任务。"""
+        from services.chat_send_scheduler import NotSent
+
+        logger.info(f"【{self.cookie_id}】AI回复投递恢复循环已启动")
+        try:
+            while True:
+                try:
+                    if not self._ai_reply_repair_enabled():
+                        await asyncio.sleep(2.0)
+                        continue
+                    service = AIReplyDeliveryService(db_manager)
+                    if not service.ready():
+                        await asyncio.sleep(2.0)
+                        continue
+                    websocket = getattr(self, 'ws', None)
+                    if websocket is None or getattr(websocket, 'closed', False):
+                        await asyncio.sleep(1.0)
+                        continue
+                    try:
+                        owner_id = int(self.user_id or 0)
+                        current_owner = int(db_manager.get_cookie_user_id(self.cookie_id) or 0)
+                    except (TypeError, ValueError):
+                        owner_id = 0
+                        current_owner = 0
+                    if owner_id <= 0 or owner_id != current_owner:
+                        await asyncio.sleep(2.0)
+                        continue
+
+                    refresh_status = db_manager.get_account_session_refresh(self.cookie_id) or {}
+                    if not self._session_refresh_blocks_listener(refresh_status):
+                        await asyncio.to_thread(
+                            service.wake_waiting,
+                            owner_id=owner_id,
+                            cookie_id=self.cookie_id,
+                            stage='waiting_login',
+                        )
+
+                    job = await asyncio.to_thread(
+                        service.claim_next,
+                        owner_id=owner_id,
+                        cookie_id=self.cookie_id,
+                    )
+                    if not job:
+                        await asyncio.sleep(1.0)
+                        continue
+                    inbound = await asyncio.to_thread(
+                        service.load_inbound,
+                        int(job['id']),
+                        owner_id=owner_id,
+                        cookie_id=self.cookie_id,
+                    )
+                    if not inbound:
+                        await asyncio.to_thread(
+                            service.terminal,
+                            int(job['id']),
+                            str(job.get('lease_token') or ''),
+                            state='failed',
+                            stage='inbound_missing',
+                            reason='inbound_missing',
+                        )
+                        continue
+                    quality_event = SimpleNamespace(
+                        event_id=inbound['event_id'],
+                        generation=inbound['generation'],
+                        mode='on',
+                        duplicate=False,
+                        conversation_id=None,
+                    )
+                    observed = float(inbound.get('observed_at') or time.time())
+                    msg_time = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(observed))
+                    try:
+                        await self._run_claimed_ai_reply_delivery(
+                            job,
+                            websocket=websocket,
+                            send_user_name='买家',
+                            send_user_id=inbound['buyer_id'],
+                            send_message=inbound['content'],
+                            item_id=inbound['item_id'],
+                            chat_id=inbound['chat_id'],
+                            msg_time=msg_time,
+                            image_refs=inbound.get('image_refs'),
+                            order_id=inbound.get('order_id') or None,
+                            quality_event=quality_event,
+                        )
+                    except NotSent:
+                        # 状态机已经写明等待/重试原因；本轮无需额外动作。
+                        pass
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning(
+                        "【{}】AI回复投递恢复循环单轮异常: error_type={}",
+                        self.cookie_id,
+                        type(exc).__name__,
+                    )
+                    await asyncio.sleep(2.0)
+        except asyncio.CancelledError:
+            raise
+        finally:
+            logger.info(f"【{self.cookie_id}】AI回复投递恢复循环已退出")
 
     async def pause_cleanup_loop(self):
         """定期清理过期的暂停记录、锁和缓存"""
@@ -8208,6 +9623,8 @@ class XianyuLive:
                 l3_cookie,
                 browser_user_agent=self.browser_user_agent or detect_default_browser_user_agent(),
                 expected_xianyu_unb=profile_unb,
+                # 保活跑在健康会话上：换发会话必须先通过建连演练才允许交接
+                preflight_ws=True,
             )
             if updated:
                 await asyncio.to_thread(db_manager.mark_cookie_validated, self.cookie_id)
@@ -8269,6 +9686,8 @@ class XianyuLive:
                 getattr(seeded, "browser_user_agent", "") or self.browser_user_agent
             ),
             expected_xianyu_unb=profile_unb,
+            # 重建也跑在健康会话上：附带换发的会话同样先过建连演练
+            preflight_ws=True,
         )
         if updated:
             await asyncio.to_thread(db_manager.mark_cookie_validated, self.cookie_id)
@@ -8571,9 +9990,11 @@ class XianyuLive:
                             websocket,
                         )
                         if not acknowledged:
+                            await self._preserve_ack_failed_normal_chat(message_data)
                             self._websocket_bootstrap_error = ConnectionError(
                                 "websocket bootstrap ACK failed"
                             )
+                            await self._close_dead_websocket(websocket)
                             return
                         await self.handle_message(
                             message_data,
@@ -8672,10 +10093,229 @@ class XianyuLive:
 
         return None
 
+    @staticmethod
+    def _processed_message_record(record):
+        """Normalize legacy timestamp-only and current stateful dedup records."""
+        if isinstance(record, dict):
+            return (
+                str(record.get("state") or "completed"),
+                float(record.get("timestamp") or 0),
+            )
+        try:
+            return "completed", float(record or 0)
+        except (TypeError, ValueError):
+            return "completed", 0.0
+
+    def _dedup_message_id(self, chat_id: str, send_message: str, message_data: dict) -> str:
+        message_id = self._extract_message_id(message_data)
+        if message_id:
+            return str(message_id)
+        try:
+            create_time = 0
+            if isinstance(message_data, dict) and "1" in message_data:
+                message_1 = message_data.get("1")
+                if isinstance(message_1, dict):
+                    create_time = message_1.get("5", 0)
+            return f"{chat_id}_{send_message}_{create_time}"
+        except Exception:
+            return f"{chat_id}_{send_message}_{int(time.time() * 1000)}"
+
+    async def _dedup_record_blocks_message(self, message_id: str) -> bool:
+        if not message_id:
+            return False
+        async with self.processed_message_ids_lock:
+            record = self.processed_message_ids.get(message_id)
+            if record is None:
+                return False
+            _, timestamp = self._processed_message_record(record)
+            if time.time() - timestamp >= self.message_expire_time:
+                self.processed_message_ids.pop(message_id, None)
+                return False
+            return True
+
+    async def _durable_quality_reply_blocks_duplicate(
+        self,
+        *,
+        chat_id: str,
+        buyer_id: str,
+        item_id: str,
+        event_id: str,
+    ) -> bool:
+        """Use persisted delivery evidence to survive listener replacement/restart."""
+        normalized_event_id = str(event_id or "").strip()
+        if not normalized_event_id:
+            return False
+
+        def already_submitted() -> bool:
+            with db_manager.lock:
+                row = db_manager.conn.execute(
+                    "SELECT 1 FROM ai_conversations "
+                    "WHERE cookie_id=? AND chat_id=? AND user_id=? AND item_id=? "
+                    "AND role IN ('assistant','assistant_generated') AND reply_to_id=? "
+                    "AND delivery_state IN ('succeeded','ambiguous') LIMIT 1",
+                    (
+                        str(self.cookie_id),
+                        str(chat_id or ""),
+                        str(buyer_id or ""),
+                        str(item_id or ""),
+                        normalized_event_id,
+                    ),
+                ).fetchone()
+                return bool(row)
+
+        try:
+            return await asyncio.to_thread(already_submitted)
+        except Exception as exc:
+            # record_inbound 已经证明这是 duplicate。无法读取持久出站证据时，
+            # 宁可等下一次重投再判断，也不能在未知状态下自动重复发送。
+            logger.warning(
+                "【{}】持久去重证据读取失败，保守阻断重复回复: error_type={}",
+                self.cookie_id,
+                type(exc).__name__,
+            )
+            return True
+
+    async def _release_pending_message_id(self, message_id: str) -> None:
+        if not message_id:
+            return
+        async with self.processed_message_ids_lock:
+            record = self.processed_message_ids.get(message_id)
+            state, _ = self._processed_message_record(record)
+            if record is not None and state == "pending":
+                self.processed_message_ids.pop(message_id, None)
+
+    async def _mark_message_completed(self, message_id: str) -> None:
+        if not message_id:
+            return
+        async with self.processed_message_ids_lock:
+            self.processed_message_ids[message_id] = {
+                "state": "completed",
+                "timestamp": time.time(),
+            }
+
+    async def _schedule_debounced_reply_legacy(
+        self, chat_id: str, message_data: dict, websocket,
+        send_user_name: str, send_user_id: str, send_message: str,
+        item_id: str, msg_time: str, image_refs=None,
+        order_id: str = None, quality_event=None,
+    ):
+        """Original debounce/dedup behavior for accounts outside the stability gate."""
+        message_id = self._dedup_message_id(chat_id, send_message, message_data)
+
+        async with self.processed_message_ids_lock:
+            current_time = time.time()
+            if message_id in self.processed_message_ids:
+                _, last_process_time = self._processed_message_record(
+                    self.processed_message_ids[message_id]
+                )
+                time_elapsed = current_time - last_process_time
+                if time_elapsed < self.message_expire_time:
+                    remaining_time = int(self.message_expire_time - time_elapsed)
+                    logger.warning(
+                        f"【{self.cookie_id}】消息已处理过，距离可重复回复还需 {remaining_time} 秒"
+                    )
+                    return
+                logger.info(
+                    f"【{self.cookie_id}】消息去重记录已超过 {int(time_elapsed/60)} 分钟，允许重新回复"
+                )
+
+            self.processed_message_ids[message_id] = {
+                "state": "pending", "timestamp": current_time,
+            }
+            if len(self.processed_message_ids) > self.processed_message_ids_max_size:
+                expired_ids = [
+                    msg_id
+                    for msg_id, record in self.processed_message_ids.items()
+                    if current_time - self._processed_message_record(record)[1]
+                    > self.message_expire_time
+                ]
+                for msg_id in expired_ids:
+                    del self.processed_message_ids[msg_id]
+                logger.info(f"【{self.cookie_id}】已清理 {len(expired_ids)} 个过期消息ID")
+                if len(self.processed_message_ids) > self.processed_message_ids_max_size:
+                    sorted_ids = sorted(
+                        self.processed_message_ids.items(),
+                        key=lambda item: self._processed_message_record(item[1])[1],
+                    )
+                    remove_count = len(sorted_ids) // 2
+                    for msg_id, _ in sorted_ids[:remove_count]:
+                        del self.processed_message_ids[msg_id]
+                    logger.info(f"【{self.cookie_id}】消息ID去重字典过大，已清理 {remove_count} 个最旧记录")
+
+        async with self.message_debounce_lock:
+            if chat_id in self.message_debounce_tasks:
+                old_task = self.message_debounce_tasks[chat_id].get('task')
+                if old_task and not old_task.done():
+                    old_task.cancel()
+                    logger.warning(f"【{self.cookie_id}】取消旧防抖任务")
+
+            current_timer = time.time()
+            self.message_debounce_tasks[chat_id] = {
+                'last_message': {
+                    'message_data': message_data,
+                    'websocket': websocket,
+                    'send_user_name': send_user_name,
+                    'send_user_id': send_user_id,
+                    'send_message': send_message,
+                    'item_id': item_id,
+                    'msg_time': msg_time,
+                    'image_refs': image_refs or (),
+                    'order_id': order_id,
+                    'quality_event': quality_event,
+                },
+                'timer': current_timer,
+            }
+
+            async def debounce_task():
+                saved_timer = current_timer
+                try:
+                    await asyncio.sleep(self.message_debounce_delay)
+                    async with self.message_debounce_lock:
+                        if chat_id not in self.message_debounce_tasks:
+                            return
+                        debounce_info = self.message_debounce_tasks[chat_id]
+                        if saved_timer != debounce_info['timer']:
+                            logger.warning(f"【{self.cookie_id}】防抖期间有新消息，跳过旧消息处理")
+                            return
+                        last_msg = debounce_info['last_message']
+                        del self.message_debounce_tasks[chat_id]
+
+                    logger.info(
+                        f"【{self.cookie_id}】防抖延迟结束，开始处理最后一条消息: "
+                        f"message_length={len(last_msg['send_message'] or '')}"
+                    )
+                    await self._process_chat_message_reply(
+                        last_msg['message_data'], last_msg['websocket'],
+                        last_msg['send_user_name'], last_msg['send_user_id'],
+                        last_msg['send_message'], last_msg['item_id'], chat_id,
+                        last_msg['msg_time'], last_msg.get('image_refs'),
+                        last_msg.get('order_id'), last_msg.get('quality_event'),
+                    )
+                    await self._mark_message_completed(message_id)
+                except asyncio.CancelledError:
+                    logger.warning(f"【{self.cookie_id}】防抖任务被取消")
+                except Exception as e:
+                    not_sent_reason = self._chat_not_sent_reason(e)
+                    if not_sent_reason:
+                        await self._release_pending_message_id(message_id)
+                        logger.warning("回复明确未发送，释放去重记录: reason={}", not_sent_reason)
+                    else:
+                        await self._mark_message_completed(message_id)
+                        logger.error(f"【{self.cookie_id}】处理防抖回复时发生错误: {self._safe_str(e)}")
+                    async with self.message_debounce_lock:
+                        current_info = self.message_debounce_tasks.get(chat_id)
+                        if current_info is not None and current_info.get('timer') == saved_timer:
+                            del self.message_debounce_tasks[chat_id]
+
+            task = self._create_tracked_task(debounce_task())
+            self.message_debounce_tasks[chat_id]['task'] = task
+            logger.warning(f"【{self.cookie_id}】创建防抖任务，延迟 {self.message_debounce_delay} 秒")
+
     async def _schedule_debounced_reply(self, chat_id: str, message_data: dict, websocket,
                                        send_user_name: str, send_user_id: str, send_message: str,
                                        item_id: str, msg_time: str, image_refs=None,
-                                       order_id: str = None):
+                                       order_id: str = None, quality_event=None,
+                                       decoded_message: dict = None):
         """
         调度防抖回复：如果用户连续发送消息，等待用户停止发送后再回复最后一条消息
 
@@ -8689,36 +10329,40 @@ class XianyuLive:
             item_id: 商品ID
             msg_time: 消息时间
         """
+        repair_debounce = bool(
+            self._ai_reply_repair_enabled()
+            and str(getattr(quality_event, 'mode', '') or '') == 'on'
+            and str(getattr(quality_event, 'event_id', '') or '')
+            and int(getattr(quality_event, 'generation', 0) or 0) > 0
+        )
+        if self._chat_stability_policy() is None and not repair_debounce:
+            return await self._schedule_debounced_reply_legacy(
+                chat_id, message_data, websocket, send_user_name, send_user_id,
+                send_message, item_id, msg_time, image_refs, order_id, quality_event,
+            )
+
+        dedup_message = decoded_message if isinstance(decoded_message, dict) else message_data
+
         # 提取消息ID并检查是否已处理
-        message_id = self._extract_message_id(message_data)
-        # 如果没有 messageId，使用备用标识（chat_id + send_message + 时间戳）
-        if not message_id:
-            try:
-                # 尝试从消息数据中提取时间戳
-                create_time = 0
-                if isinstance(message_data, dict) and "1" in message_data:
-                    message_1 = message_data.get("1")
-                    if isinstance(message_1, dict):
-                        create_time = message_1.get("5", 0)
-                # 使用组合键作为备用标识
-                message_id = f"{chat_id}_{send_message}_{create_time}"
-            except Exception:
-                # 如果提取失败，使用当前时间戳
-                message_id = f"{chat_id}_{send_message}_{int(time.time() * 1000)}"
+        message_id = self._dedup_message_id(chat_id, send_message, dedup_message)
 
         async with self.processed_message_ids_lock:
             current_time = time.time()
 
             # 检查消息是否已处理且未过期
             if message_id in self.processed_message_ids:
-                last_process_time = self.processed_message_ids[message_id]
+                existing_record = self.processed_message_ids[message_id]
+                existing_state, last_process_time = self._processed_message_record(
+                    existing_record
+                )
                 time_elapsed = current_time - last_process_time
 
                 # 如果消息处理时间未超过1小时，跳过
                 if time_elapsed < self.message_expire_time:
                     remaining_time = int(self.message_expire_time - time_elapsed)
                     logger.warning(
-                        f"【{self.cookie_id}】消息已处理过，距离可重复回复还需 {remaining_time} 秒"
+                        f"【{self.cookie_id}】消息去重命中 state={existing_state}，"
+                        f"距离可重复回复还需 {remaining_time} 秒"
                     )
                     return
                 else:
@@ -8727,16 +10371,20 @@ class XianyuLive:
                         f"【{self.cookie_id}】消息去重记录已超过 {int(time_elapsed/60)} 分钟，允许重新回复"
                     )
 
-            # 标记消息ID为已处理（更新或添加时间戳）
-            self.processed_message_ids[message_id] = current_time
+            # 先标记 pending；真正进入回复处理时才转 completed。
+            self.processed_message_ids[message_id] = {
+                "state": "pending",
+                "timestamp": current_time,
+            }
 
             # 定期清理过期的消息ID
             if len(self.processed_message_ids) > self.processed_message_ids_max_size:
                 # 清理超过1小时的旧记录
-                expired_ids = [
-                    msg_id for msg_id, timestamp in self.processed_message_ids.items()
-                    if current_time - timestamp > self.message_expire_time
-                ]
+                expired_ids = []
+                for msg_id, record in self.processed_message_ids.items():
+                    _, timestamp = self._processed_message_record(record)
+                    if current_time - timestamp > self.message_expire_time:
+                        expired_ids.append(msg_id)
 
                 for msg_id in expired_ids:
                     del self.processed_message_ids[msg_id]
@@ -8745,7 +10393,10 @@ class XianyuLive:
 
                 # 如果清理后仍然过大，删除最旧的一半
                 if len(self.processed_message_ids) > self.processed_message_ids_max_size:
-                    sorted_ids = sorted(self.processed_message_ids.items(), key=lambda x: x[1])
+                    sorted_ids = sorted(
+                        self.processed_message_ids.items(),
+                        key=lambda item: self._processed_message_record(item[1])[1],
+                    )
                     remove_count = len(sorted_ids) // 2
                     for msg_id, _ in sorted_ids[:remove_count]:
                         del self.processed_message_ids[msg_id]
@@ -8754,16 +10405,20 @@ class XianyuLive:
         async with self.message_debounce_lock:
             # 如果该chat_id已有防抖任务，取消它
             if chat_id in self.message_debounce_tasks:
-                old_task = self.message_debounce_tasks[chat_id].get('task')
+                old_info = self.message_debounce_tasks[chat_id]
+                old_task = old_info.get('task')
                 if old_task and not old_task.done():
                     old_task.cancel()
                     logger.warning(f"【{self.cookie_id}】取消旧防抖任务")
+                old_message_id = str(old_info.get('message_id') or '')
+                if old_message_id and old_message_id != message_id:
+                    await self._release_pending_message_id(old_message_id)
 
             # 更新最后一条消息信息
             current_timer = time.time()
             self.message_debounce_tasks[chat_id] = {
                 'last_message': {
-                    'message_data': message_data,
+                    'message_data': dedup_message,
                     'websocket': websocket,
                     'send_user_name': send_user_name,
                     'send_user_id': send_user_id,
@@ -8772,13 +10427,16 @@ class XianyuLive:
                     'msg_time': msg_time,
                     'image_refs': image_refs or (),
                     'order_id': order_id,
+                    'quality_event': quality_event,
                 },
-                'timer': current_timer
+                'timer': current_timer,
+                'message_id': message_id,
             }
 
             # 创建新的防抖任务
             async def debounce_task():
                 saved_timer = current_timer  # 保存创建任务时的时间戳
+                processing_started = False
                 try:
                     # 等待防抖延迟时间
                     await asyncio.sleep(self.message_debounce_delay)
@@ -8805,36 +10463,133 @@ class XianyuLive:
                         f"【{self.cookie_id}】防抖延迟结束，开始处理最后一条消息: "
                         f"message_length={len(last_msg['send_message'] or '')}"
                     )
-                    await self._process_chat_message_reply(
-                        last_msg['message_data'],
-                        last_msg['websocket'],
-                        last_msg['send_user_name'],
-                        last_msg['send_user_id'],
-                        last_msg['send_message'],
-                        last_msg['item_id'],
-                        chat_id,
-                        last_msg['msg_time'],
-                        last_msg.get('image_refs'),
-                        last_msg.get('order_id'),
-                    )
+                    processing_started = True
+                    last_quality_event = last_msg.get('quality_event')
+                    event_id = str(getattr(last_quality_event, 'event_id', '') or '')
+                    generation = int(getattr(last_quality_event, 'generation', 0) or 0)
+                    if repair_debounce and event_id and generation > 0:
+                        service = AIReplyDeliveryService(db_manager)
+                        claimed = await asyncio.to_thread(
+                            service.claim_event,
+                            owner_id=int(self.user_id or 0),
+                            cookie_id=self.cookie_id,
+                            event_id=event_id,
+                        )
+                        if claimed:
+                            await self._run_claimed_ai_reply_delivery(
+                                claimed,
+                                websocket=last_msg['websocket'],
+                                send_user_name=last_msg['send_user_name'],
+                                send_user_id=last_msg['send_user_id'],
+                                send_message=last_msg['send_message'],
+                                item_id=last_msg['item_id'],
+                                chat_id=chat_id,
+                                msg_time=last_msg['msg_time'],
+                                image_refs=last_msg.get('image_refs'),
+                                order_id=last_msg.get('order_id'),
+                                quality_event=last_quality_event,
+                            )
+                        else:
+                            existing_job = await asyncio.to_thread(
+                                service.get_event,
+                                owner_id=int(self.user_id or 0),
+                                cookie_id=self.cookie_id,
+                                event_id=event_id,
+                            )
+                            if not existing_job:
+                                from services.chat_send_scheduler import NotSent
+                                raise NotSent("delivery_job_missing")
+                            logger.info(
+                                "【{}】回复任务已由持久状态接管: state={} stage={}",
+                                self.cookie_id,
+                                existing_job.get('state'),
+                                existing_job.get('stage'),
+                            )
+                    else:
+                        await self._process_chat_message_reply(
+                            last_msg['message_data'],
+                            last_msg['websocket'],
+                            last_msg['send_user_name'],
+                            last_msg['send_user_id'],
+                            last_msg['send_message'],
+                            last_msg['item_id'],
+                            chat_id,
+                            last_msg['msg_time'],
+                            last_msg.get('image_refs'),
+                            last_msg.get('order_id'),
+                            last_quality_event,
+                        )
+                    await self._mark_message_completed(message_id)
 
                 except asyncio.CancelledError:
                     logger.warning(f"【{self.cookie_id}】防抖任务被取消")
+                    if processing_started:
+                        last_quality_event = locals().get('last_quality_event')
+                        event_id = str(getattr(last_quality_event, 'event_id', '') or '')
+                        if repair_debounce and event_id:
+                            service = AIReplyDeliveryService(db_manager)
+                            job = await asyncio.to_thread(
+                                service.get_event,
+                                owner_id=int(self.user_id or 0),
+                                cookie_id=self.cookie_id,
+                                event_id=event_id,
+                            )
+                            if job and (
+                                str(job.get('state') or '') in NO_RETRY_STATES
+                                or int(job.get('submitted_count') or 0) > 0
+                            ):
+                                await self._mark_message_completed(message_id)
+                            else:
+                                await self._release_pending_message_id(message_id)
+                        else:
+                            # 旧路径无法证明取消发生在写前还是写后，继续保守去重。
+                            await self._mark_message_completed(message_id)
+                    else:
+                        await self._release_pending_message_id(message_id)
                 except Exception as e:
-                    logger.error(f"【{self.cookie_id}】处理防抖回复时发生错误: {self._safe_str(e)}")
+                    not_sent_reason = self._chat_not_sent_reason(e)
+                    if not_sent_reason:
+                        await self._release_pending_message_id(message_id)
+                        logger.warning(
+                            "【{}】防抖回复明确未发送，释放pending: reason={}",
+                            self.cookie_id,
+                            not_sent_reason,
+                        )
+                    else:
+                        await self._mark_message_completed(message_id)
+                        logger.error(f"【{self.cookie_id}】处理防抖回复时发生错误: {self._safe_str(e)}")
                     # 确保从防抖任务中移除
                     async with self.message_debounce_lock:
-                        if chat_id in self.message_debounce_tasks:
+                        current_info = self.message_debounce_tasks.get(chat_id)
+                        if (
+                            current_info is not None
+                            and current_info.get('timer') == saved_timer
+                        ):
                             del self.message_debounce_tasks[chat_id]
 
             task = self._create_tracked_task(debounce_task())
             self.message_debounce_tasks[chat_id]['task'] = task
             logger.warning(f"【{self.cookie_id}】创建防抖任务，延迟 {self.message_debounce_delay} 秒")
 
+    async def _send_reply_with_recovery(self, send, *args, **kwargs):
+        """Recover one known-unsent reply segment, without regenerating/replaying the turn."""
+        from services.chat_reply_reliability import send_reply_segment
+        return await send_reply_segment(send, *args, **kwargs)
+
+    async def _get_ai_reply_with_availability(self, failures, *args, **kwargs):
+        """Keep budget rejection distinct from an intentionally empty answer."""
+        from services.ai_turn_budget import AITurnUnavailable
+        from services.chat_send_scheduler import NotSent
+        try:
+            return await self.get_ai_reply(*args, **kwargs)
+        except AITurnUnavailable as exc:
+            failures.append(NotSent(f"ai_generation_{exc.reason}"))
+            return None
+
     async def _process_chat_message_reply(self, message_data: dict, websocket, send_user_name: str,
                                          send_user_id: str, send_message: str, item_id: str,
                                          chat_id: str, msg_time: str, image_refs=None,
-                                         order_id: str = None):
+                                         order_id: str = None, quality_event=None):
         """
         处理聊天消息的回复逻辑（从handle_message中提取出来的核心回复逻辑）
 
@@ -8848,14 +10603,62 @@ class XianyuLive:
             chat_id: 聊天ID
             msg_time: 消息时间
         """
+        if quality_event is not None and str(getattr(quality_event, 'mode', '') or '') == 'on':
+            from services.ai_reply_recovery_runtime import durable_reply_entry
+            if await durable_reply_entry(
+                self, message_data=message_data, websocket=websocket,
+                send_user_name=send_user_name, send_user_id=send_user_id,
+                send_message=send_message, item_id=item_id, chat_id=chat_id,
+                msg_time=msg_time, image_refs=image_refs, order_id=order_id,
+                quality_event=quality_event,
+            ):
+                return
         reply = None
         reply_source = ''
         shadow_scheduled = False
+        quality_mode = conversation_quality_mode(self.cookie_id)
+        quality_event_id = str(getattr(quality_event, 'event_id', '') or '')
+        quality_generation = int(getattr(quality_event, 'generation', 0) or 0)
+        quality_active = bool(
+            quality_mode == 'on'
+            and quality_event_id
+            and quality_generation > 0
+            and str(getattr(quality_event, 'mode', '') or '') == 'on'
+        )
+        active_quality_event_id = quality_event_id if quality_active else ''
+        reply_record_id = None
+        send_outcome = None
+        send_ack = None
+        positive_delivery_confirmed = False
+        reply_segment_submitted = False
+        generation_failures = []
+
+        quality_history_metadata = {
+            'generation': quality_generation,
+            'buyer_id': send_user_id,
+        }
+        if quality_active:
+            try:
+                quality_profile = db_manager.get_ai_item_knowledge_profile(self.cookie_id, item_id) or {}
+                quality_history_metadata['knowledge_version'] = int(
+                    quality_profile.get('published_version') or 0
+                )
+                quality_history_metadata['knowledge_source'] = (
+                    'published' if quality_profile.get('published') else 'none'
+                )
+            except Exception:
+                quality_history_metadata['knowledge_version'] = 0
+                quality_history_metadata['knowledge_source'] = 'unknown'
         try:
             # 自动回复消息
             if not AUTO_REPLY.get('enabled', True):
                 logger.info(f"[{msg_time}] 【{self.cookie_id}】【系统】自动回复已禁用")
                 return
+
+            # Durable handoff is scoped by intent; generic product questions remain answerable.
+            from support_handoff import SupportService
+            from ai_reply_engine import ai_reply_engine
+            support = SupportService(db_manager)
 
             # 检查该chat_id是否处于暂停状态
             if pause_manager.is_chat_paused(chat_id, self.cookie_id):
@@ -8865,35 +10668,229 @@ class XianyuLive:
                 logger.info(f"[{msg_time}] 【{self.cookie_id}】【系统】自动回复已暂停，剩余时间: {remaining_minutes}分{remaining_seconds}秒")
                 return
 
-            # 按关键词、AI、默认回复的顺序处理；旧的未认证内部 API
+            pending_fact_answer = False
+            if quality_active:
+                session = await asyncio.to_thread(
+                    AIConversationStateService(db_manager).get_session,
+                    self.cookie_id, chat_id, send_user_id, item_id,
+                )
+                pending_fact_answer = bool(
+                    session.get('pending_question_fact_kind')
+                    and int(session.get('pending_question_generation') or 0) == quality_generation
+                    and re.fullmatch(
+                        r'\s*(?:\d{1,7}(?:额度|点数|积分)?|有|有的|没有|没|是的|对)\s*[。！!]*',
+                        str(send_message or ''),
+                    )
+                )
+            support_result = None if pending_fact_answer else await support.route(
+                self, ai_reply_engine, send_user_id, item_id, chat_id, send_message, order_id,
+            )
+            if support_result is not None:
+                import uuid
+                request_id = uuid.uuid4().hex
+                content = support_result.get('reply')
+                if content:
+                    content = self._sanitize_customer_reply(content)
+                    selected_support_order = str(support_result.get('order_id') or '').strip()
+                    if quality_active:
+                        current = await asyncio.to_thread(
+                            AIConversationStateService(db_manager).is_current,
+                            cookie_id=self.cookie_id,
+                            chat_id=chat_id,
+                            buyer_id=send_user_id,
+                            item_id=item_id,
+                            event_id=active_quality_event_id,
+                            generation=quality_generation,
+                        )
+                        if not current:
+                            logger.info(f'【{self.cookie_id}】旧 generation support 回复已丢弃，不发送')
+                            return
+                        if selected_support_order:
+                            await asyncio.to_thread(
+                                AIConversationStateService(db_manager).update_session,
+                                cookie_id=self.cookie_id,
+                                chat_id=chat_id,
+                                buyer_id=send_user_id,
+                                item_id=item_id,
+                                event_id=active_quality_event_id,
+                                generation=quality_generation,
+                                selected_order_id=selected_support_order,
+                            )
+                            quality_history_metadata['selected_order_id'] = selected_support_order
+                    if not quality_active:
+                        ai_reply_engine.save_conversation(chat_id,self.cookie_id,send_user_id,item_id,'buyer',send_message,
+                            order_id=support_result.get('order_id'),source='buyer',delivery_state='received')
+                    record = ai_reply_engine._save_conversation_record(chat_id,self.cookie_id,
+                        send_user_id if quality_active else self.myid,item_id,
+                        'assistant',content,order_id=support_result.get('order_id'),source='system',delivery_state='pending',
+                        reply_to_id=active_quality_event_id or None,
+                        metadata=quality_history_metadata if quality_active else None)
+                    outcome = 'ambiguous'
+                    support_not_sent_exc = None
+                    stability_policy = self._chat_stability_policy()
+                    try:
+                        if quality_active:
+                            current = await asyncio.to_thread(
+                                AIConversationStateService(db_manager).is_current,
+                                cookie_id=self.cookie_id,
+                                chat_id=chat_id,
+                                buyer_id=send_user_id,
+                                item_id=item_id,
+                                event_id=active_quality_event_id,
+                                generation=quality_generation,
+                            )
+                            if not current:
+                                if record:
+                                    ai_reply_engine.mark_conversation_delivery(
+                                        chat_id, self.cookie_id, item_id, 'failed', record_id=record['id']
+                                    )
+                                logger.info(f'【{self.cookie_id}】发送前 generation 已更新，support 回复取消')
+                                return
+                        ack = await self._send_reply_with_recovery(self.send_msg,
+                            websocket,
+                            chat_id,
+                            send_user_id,
+                            content,
+                            wait_for_response=True,
+                            respect_pause=True,
+                            item_id=item_id,
+                            quality_event_id=active_quality_event_id,
+                            quality_generation=quality_generation,
+                        )
+                        if isinstance(ack, dict):
+                            outcome = self._customer_send_status(ack)
+                    except Exception as exc:
+                        not_sent_reason = self._chat_not_sent_reason(exc)
+                        if not_sent_reason:
+                            outcome = 'failed'
+                            support_not_sent_exc = exc
+                            logger.warning(
+                                'CUSTOMER_SEND result=not_sent kind=support reason={}',
+                                not_sent_reason,
+                            )
+                        elif stability_policy is not None:
+                            logger.warning(
+                                'CUSTOMER_SEND result=ambiguous kind=support reason={}',
+                                type(exc).__name__,
+                            )
+                    if record:
+                        ai_reply_engine.mark_conversation_delivery(chat_id,self.cookie_id,item_id,
+                            outcome,record_id=record['id'])
+                    if support_not_sent_exc is not None:
+                        raise support_not_sent_exc
+                    if quality_active and outcome == 'succeeded':
+                        self._mark_ai_reply_delivery_workflow_complete(
+                            active_quality_event_id, quality_generation,
+                        )
+                        ack_headers = ack.get('headers') if isinstance(ack, dict) else {}
+                        outbound_event_id = str(
+                            (ack_headers or {}).get('mid') or f'reply:{active_quality_event_id}'
+                        )
+                        await asyncio.to_thread(
+                            AIConversationStateService(db_manager).set_pending_question,
+                            cookie_id=self.cookie_id,
+                            chat_id=chat_id,
+                            buyer_id=send_user_id,
+                            item_id=item_id,
+                            event_id=active_quality_event_id,
+                            generation=quality_generation,
+                            question=content,
+                            question_event_id=outbound_event_id,
+                        )
+                    logger.info('SUPPORT_TURN request_id={} account_ref={} route={} delivery={}', request_id,
+                        hashlib.sha256(self.cookie_id.encode()).hexdigest()[:12],support_result['route'],outcome)
+                return
+
+            # 按关键词、FAQ 直答、AI、默认回复的顺序处理；旧的未认证内部 API
             # 不再接收聊天、账号或商品标识。
             if not reply:
+                faq_hint = None
                 # 1. 首先尝试关键词匹配（传入商品ID）
-                reply = None if image_refs else await self.get_keyword_reply(
+                keyword_reply = None if image_refs else await self.get_keyword_reply(
                     send_user_name, send_user_id, send_message, item_id
                 )
-                if reply == "EMPTY_REPLY":
+                if keyword_reply == "EMPTY_REPLY":
                     # 匹配到关键词但回复内容为空，不进行任何回复
                     logger.info(f"[{msg_time}] 【{self.cookie_id}】匹配到空回复关键词，跳过自动回复")
                     return
-                elif reply:
-                    reply_source = '关键词'  # 标记为关键词回复
+                if quality_active and ai_reply_engine.is_ai_enabled(self.cookie_id):
+                    faq_result = None if image_refs else await self.get_faq_reply(
+                        send_user_id, send_message, item_id, chat_id,
+                        order_id=order_id,
+                        order_scope='exact' if order_id else None,
+                    )
+                    candidates = ConversationReplyCoordinator.candidates(
+                        send_message, keyword_reply, faq_result,
+                    )
+                    compose = ConversationReplyCoordinator.should_model_compose(
+                        self.cookie_id,
+                        message=send_message,
+                        ai_enabled=ai_reply_engine.is_ai_enabled(self.cookie_id),
+                        image_refs=image_refs,
+                        candidates=candidates,
+                    )
+                    if compose:
+                        faq_hint = candidates.hint(send_message)
+                    elif candidates.keyword:
+                        reply = candidates.keyword
+                        reply_source = '关键词'
+                    elif candidates.faq:
+                        reply = candidates.faq
+                        reply_source = 'FAQ'
                 else:
-                    # 2. 关键词匹配失败，如果AI开关打开，尝试AI回复
+                    if keyword_reply:
+                        reply = keyword_reply
+                        reply_source = '关键词'  # 标记为关键词回复
+                    else:
+                        # 1.5 FAQ 直答（仅文本消息；没有已发布条目时返回 None，行为与以前完全相同）
+                        faq_result = None if image_refs else await self.get_faq_reply(
+                            send_user_id, send_message, item_id, chat_id,
+                            order_id=order_id,
+                            order_scope='exact' if order_id else None,
+                        )
+                        if faq_result and faq_result.get('reply'):
+                            reply = faq_result['reply']
+                            reply_source = 'FAQ'  # 标记为 FAQ 直答（写库来源复用 keyword）
+                        elif faq_result:
+                            faq_hint = faq_result.get('hint')
+                if not reply:
+                    # 2. 关键词/FAQ 都未直答，如果AI开关打开，尝试AI回复
                     if image_refs:
-                        reply = await self.get_ai_reply(
+                        reply = await self._get_ai_reply_with_availability(generation_failures,
                             send_user_name, send_user_id, send_message, item_id, chat_id,
-                            image_refs=image_refs,
+                            image_refs=image_refs, order_id=order_id,
+                            order_scope='exact' if order_id else None,
+                            event_id=active_quality_event_id or None,
+                            generation=quality_generation,
+                        )
+                    elif faq_hint:
+                        reply = await self._get_ai_reply_with_availability(generation_failures,
+                            send_user_name, send_user_id, send_message, item_id, chat_id,
+                            faq_hint=faq_hint, order_id=order_id,
+                            order_scope='exact' if order_id else None,
+                            event_id=active_quality_event_id or None,
+                            generation=quality_generation,
                         )
                     else:
-                        reply = await self.get_ai_reply(
+                        reply = await self._get_ai_reply_with_availability(generation_failures,
                             send_user_name, send_user_id, send_message, item_id, chat_id,
+                            order_id=order_id,
+                            order_scope='exact' if order_id else None,
+                            event_id=active_quality_event_id or None,
+                            generation=quality_generation,
                         )
                     if reply:
                         reply_source = 'AI'  # 标记为AI回复
                     else:
                         # 3. 最后使用默认回复
                         default_reply_result = await self.get_default_reply(send_user_name, send_user_id, send_message, chat_id, item_id)
+                        if generation_failures:
+                            has_fallback = isinstance(default_reply_result, dict) and (
+                                bool(default_reply_result.get('image_url'))
+                                or bool(str(default_reply_result.get('text') or '').strip())
+                            )
+                            if not has_fallback:
+                                raise generation_failures[-1]
                         if default_reply_result == "EMPTY_REPLY":
                             # 默认回复内容为空，不进行任何回复
                             logger.info(f"[{msg_time}] 【{self.cookie_id}】默认回复内容为空，跳过自动回复")
@@ -8907,6 +10904,7 @@ class XianyuLive:
 
                             # 如果存在图片，先发送图片
                             if default_image_url:
+                                default_image_record_id = None
                                 try:
                                     # 处理图片URL（上传到CDN如果需要）
                                     final_image_url = default_image_url
@@ -8958,11 +10956,89 @@ class XianyuLive:
 
                                     # 发送图片
                                     if final_image_url:
-                                        await self.send_image_msg(websocket, chat_id, send_user_id, final_image_url, image_width, image_height)
+                                        if quality_active:
+                                            current = await asyncio.to_thread(
+                                                AIConversationStateService(db_manager).is_current,
+                                                cookie_id=self.cookie_id,
+                                                chat_id=chat_id,
+                                                buyer_id=send_user_id,
+                                                item_id=item_id,
+                                                event_id=active_quality_event_id,
+                                                generation=quality_generation,
+                                            )
+                                            if not current:
+                                                logger.info(f'【{self.cookie_id}】旧 generation 默认图片回复已丢弃，不发送')
+                                                return
+                                            record = await asyncio.to_thread(
+                                                ai_reply_engine._save_conversation_record,
+                                                chat_id, self.cookie_id, send_user_id, item_id,
+                                                'assistant', '[默认图片回复]', None,
+                                                order_id=order_id,
+                                                order_scope='exact' if order_id else None,
+                                                source='system',
+                                                delivery_state='pending',
+                                                reply_to_id=active_quality_event_id,
+                                                metadata={**quality_history_metadata, 'reply_source': '默认图片'},
+                                            )
+                                            default_image_record_id = record.get('id') if record else None
+                                        image_ack = await self._send_reply_with_recovery(self.send_image_msg,
+                                            websocket, chat_id, send_user_id, final_image_url,
+                                            image_width, image_height,
+                                            wait_for_response=quality_active,
+                                            respect_pause=True,
+                                            item_id=item_id,
+                                            quality_event_id=active_quality_event_id,
+                                            quality_generation=quality_generation,
+                                        )
+                                        reply_segment_submitted = True
+                                        stability_policy = self._chat_stability_policy()
+                                        image_outcome = (
+                                            self._customer_send_status(image_ack)
+                                            if (quality_active or stability_policy is not None)
+                                            else 'ambiguous'
+                                        )
+                                        positive_delivery_confirmed = (
+                                            positive_delivery_confirmed or image_outcome == 'succeeded'
+                                        )
+                                        if quality_active and default_image_record_id:
+                                            await asyncio.to_thread(
+                                                ai_reply_engine.mark_conversation_delivery,
+                                                chat_id=chat_id,
+                                                cookie_id=self.cookie_id,
+                                                item_id=item_id,
+                                                delivery_state=image_outcome,
+                                                record_id=default_image_record_id,
+                                            )
+                                        if (quality_active or stability_policy is not None) and image_outcome != 'succeeded':
+                                            logger.warning(
+                                                'CUSTOMER_SEND result={} kind=default_image account_ref={}',
+                                                image_outcome,
+                                                hashlib.sha256(self.cookie_id.encode()).hexdigest()[:12],
+                                            )
+                                            return
                                         msg_time = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
                                         logger.info(f"[{msg_time}] 【{reply_source}图片发出】发送成功")
                                 except Exception as e:
+                                    not_sent_reason = self._chat_not_sent_reason(e)
+                                    if quality_active and default_image_record_id:
+                                        await asyncio.to_thread(
+                                            ai_reply_engine.mark_conversation_delivery,
+                                            chat_id=chat_id,
+                                            cookie_id=self.cookie_id,
+                                            item_id=item_id,
+                                            delivery_state=('failed' if not_sent_reason else 'ambiguous'),
+                                            record_id=default_image_record_id,
+                                        )
                                     logger.error(f"【{self.cookie_id}】默认回复图片发送失败: {self._safe_str(e)}")
+                                    if quality_active or self._chat_stability_policy() is not None or not_sent_reason:
+                                        logger.warning(
+                                            'CUSTOMER_SEND result={} kind=default_image reason={}',
+                                            'not_sent' if not_sent_reason else 'ambiguous',
+                                            not_sent_reason or type(e).__name__,
+                                        )
+                                        if not_sent_reason:
+                                            raise
+                                        return
 
                             # 然后发送文字（如果有）
                             if default_text and default_text.strip():
@@ -8970,6 +11046,10 @@ class XianyuLive:
                             else:
                                 # 只有图片没有文字，已经发送完毕
                                 if default_image_url:
+                                    if positive_delivery_confirmed:
+                                        self._mark_ai_reply_delivery_workflow_complete(
+                                            active_quality_event_id, quality_generation,
+                                        )
                                     self._schedule_ai_shadow_reply(
                                         send_user_id, send_message, item_id, chat_id,
                                         image_refs=image_refs, order_id=order_id,
@@ -8979,41 +11059,278 @@ class XianyuLive:
                         else:
                             reply = None
 
+            if quality_active and reply:
+                current = await asyncio.to_thread(
+                    AIConversationStateService(db_manager).is_current,
+                    cookie_id=self.cookie_id,
+                    chat_id=chat_id,
+                    buyer_id=send_user_id,
+                    item_id=item_id,
+                    event_id=active_quality_event_id,
+                    generation=quality_generation,
+                )
+                if not current:
+                    logger.info(f'【{self.cookie_id}】旧 generation 回复已丢弃，不发送')
+                    if reply_source == 'AI':
+                        await self._mark_ai_reply_delivery(
+                            chat_id, item_id, reply, 'failed', reply_to_id=active_quality_event_id,
+                        )
+                    return
+
             # 注意：这里只有商品ID，没有标题和详情，根据新的规则不保存到数据库
             # 商品信息会在其他有完整信息的地方保存（如发货规则匹配时）
             # 如果有回复内容，发送消息
             if reply:
+                if quality_active and reply_source != 'AI' and not reply.startswith("__IMAGE_SEND__"):
+                    source_name = 'keyword' if reply_source in {'关键词', 'FAQ'} else 'system'
+                    record = await asyncio.to_thread(
+                        ai_reply_engine._save_conversation_record,
+                        chat_id, self.cookie_id, send_user_id, item_id, 'assistant', reply, None,
+                        order_id=order_id,
+                        order_scope='exact' if order_id else None,
+                        source=source_name,
+                        delivery_state='pending',
+                        reply_to_id=active_quality_event_id,
+                        metadata={**quality_history_metadata, 'reply_source': reply_source},
+                    )
+                    reply_record_id = record.get('id') if record else None
                 # 检查是否是图片发送标记
                 if reply.startswith("__IMAGE_SEND__"):
                     # 提取图片URL（关键词回复不包含卡券ID）
                     image_url = reply.replace("__IMAGE_SEND__", "")
+                    image_record_id = None
+                    if quality_active and reply_source != 'AI':
+                        source_name = 'keyword' if reply_source in {'关键词', 'FAQ'} else 'system'
+                        record = await asyncio.to_thread(
+                            ai_reply_engine._save_conversation_record,
+                            chat_id, self.cookie_id, send_user_id, item_id,
+                            'assistant', '[图片回复]', None,
+                            order_id=order_id,
+                            order_scope='exact' if order_id else None,
+                            source=source_name,
+                            delivery_state='pending',
+                            reply_to_id=active_quality_event_id,
+                            metadata={**quality_history_metadata, 'reply_source': reply_source},
+                        )
+                        image_record_id = record.get('id') if record else None
                     # 发送图片消息
                     try:
-                        await self.send_image_msg(websocket, chat_id, send_user_id, image_url)
+                        if quality_active:
+                            current = await asyncio.to_thread(
+                                AIConversationStateService(db_manager).is_current,
+                                cookie_id=self.cookie_id,
+                                chat_id=chat_id,
+                                buyer_id=send_user_id,
+                                item_id=item_id,
+                                event_id=active_quality_event_id,
+                                generation=quality_generation,
+                            )
+                            if not current:
+                                if image_record_id:
+                                    await asyncio.to_thread(
+                                        ai_reply_engine.mark_conversation_delivery,
+                                        chat_id=chat_id, cookie_id=self.cookie_id, item_id=item_id,
+                                        delivery_state='failed', record_id=image_record_id,
+                                    )
+                                logger.info(f'【{self.cookie_id}】发送前 generation 已更新，图片回复取消')
+                                return
+                        image_ack = await self._send_reply_with_recovery(self.send_image_msg,
+                            websocket, chat_id, send_user_id, image_url,
+                            wait_for_response=quality_active,
+                            respect_pause=True,
+                            item_id=item_id,
+                            quality_event_id=active_quality_event_id,
+                            quality_generation=quality_generation,
+                        )
+                        reply_segment_submitted = True
+                        image_outcome = 'ambiguous'
+                        stability_policy = self._chat_stability_policy()
+                        if (quality_active or stability_policy is not None) and isinstance(image_ack, dict):
+                            image_outcome = self._customer_send_status(image_ack)
+                        positive_delivery_confirmed = (
+                            positive_delivery_confirmed or image_outcome == 'succeeded'
+                        )
                         if reply_source == "AI":
                             await self._mark_ai_reply_delivery(
-                                chat_id, item_id, reply, 'ambiguous',
+                                chat_id, item_id, reply,
+                                image_outcome if (quality_active or stability_policy is not None) else 'ambiguous',
+                                reply_to_id=active_quality_event_id or None,
+                            )
+                        elif quality_active and image_record_id:
+                            await asyncio.to_thread(
+                                ai_reply_engine.mark_conversation_delivery,
+                                chat_id=chat_id, cookie_id=self.cookie_id, item_id=item_id,
+                                delivery_state=image_outcome, record_id=image_record_id,
+                            )
+                        if (quality_active or stability_policy is not None) and image_outcome != 'succeeded':
+                            logger.warning(
+                                'CUSTOMER_SEND result={} kind=image account_ref={}',
+                                image_outcome,
+                                hashlib.sha256(self.cookie_id.encode()).hexdigest()[:12],
+                            )
+                            return
+                        if image_outcome == 'succeeded':
+                            self._mark_ai_reply_delivery_workflow_complete(
+                                active_quality_event_id, quality_generation,
                             )
                         # 记录发出的图片消息
                         msg_time = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
                         logger.info(f"[{msg_time}] 【{reply_source}图片发出】发送成功")
                     except Exception as e:
                         # 图片发送失败，发送错误提示
+                        not_sent_reason = self._chat_not_sent_reason(e)
                         if reply_source == "AI":
                             await self._mark_ai_reply_delivery(
-                                chat_id, item_id, reply, 'ambiguous',
+                                chat_id, item_id, reply,
+                                'failed' if not_sent_reason else 'ambiguous',
+                                reply_to_id=active_quality_event_id or None,
+                            )
+                        elif quality_active and image_record_id:
+                            await asyncio.to_thread(
+                                ai_reply_engine.mark_conversation_delivery,
+                                chat_id=chat_id, cookie_id=self.cookie_id, item_id=item_id,
+                                delivery_state=('failed' if not_sent_reason else 'ambiguous'),
+                                record_id=image_record_id,
                             )
                         logger.error(f"图片发送失败: {self._safe_str(e)}")
-                        await self.send_msg(websocket, chat_id, send_user_id, "抱歉，图片发送失败，请稍后重试。")
+                        if quality_active or self._chat_stability_policy() is not None or not_sent_reason:
+                            logger.warning(
+                                'CUSTOMER_SEND result={} kind=image reason={}',
+                                'not_sent' if not_sent_reason else 'ambiguous',
+                                not_sent_reason or type(e).__name__,
+                            )
+                            if not_sent_reason:
+                                raise
+                            return
+                        if not quality_active or await asyncio.to_thread(
+                            AIConversationStateService(db_manager).is_current,
+                            cookie_id=self.cookie_id,
+                            chat_id=chat_id,
+                            buyer_id=send_user_id,
+                            item_id=item_id,
+                            event_id=active_quality_event_id,
+                            generation=quality_generation,
+                        ):
+                            await self.send_msg(
+                                websocket,
+                                chat_id,
+                                send_user_id,
+                                "抱歉，图片发送失败，请稍后重试。",
+                            )
                         msg_time = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
                         logger.error(f"[{msg_time}] 【{reply_source}图片发送失败】stage=send_image")
                 else:
                     # 普通文本消息
-                    await self.send_msg(websocket, chat_id, send_user_id, reply)
+                    stability_policy = self._chat_stability_policy()
+                    if quality_active:
+                        current = await asyncio.to_thread(
+                            AIConversationStateService(db_manager).is_current,
+                            cookie_id=self.cookie_id,
+                            chat_id=chat_id,
+                            buyer_id=send_user_id,
+                            item_id=item_id,
+                            event_id=active_quality_event_id,
+                            generation=quality_generation,
+                        )
+                        if not current:
+                            logger.info(f'【{self.cookie_id}】发送前 generation 已更新，文本回复取消')
+                            if reply_source == 'AI':
+                                await self._mark_ai_reply_delivery(
+                                    chat_id, item_id, reply, 'failed',
+                                    reply_to_id=active_quality_event_id,
+                                )
+                            elif reply_record_id:
+                                await asyncio.to_thread(
+                                    ai_reply_engine.mark_conversation_delivery,
+                                    chat_id=chat_id,
+                                    cookie_id=self.cookie_id,
+                                    item_id=item_id,
+                                    delivery_state='failed',
+                                    record_id=reply_record_id,
+                                )
+                            return
+                    send_not_sent_exc = None
+                    if quality_active or stability_policy is not None:
+                        send_outcome = 'ambiguous'
+                        try:
+                            send_ack = await self._send_reply_with_recovery(self.send_msg,
+                                websocket, chat_id, send_user_id, reply, wait_for_response=True,
+                                respect_pause=True,
+                                item_id=item_id,
+                                quality_event_id=active_quality_event_id,
+                                quality_generation=quality_generation,
+                            )
+                            if isinstance(send_ack, dict):
+                                send_outcome = self._customer_send_status(send_ack)
+                                positive_delivery_confirmed = (
+                                    positive_delivery_confirmed or send_outcome == 'succeeded'
+                                )
+                        except Exception as exc:
+                            not_sent_reason = self._chat_not_sent_reason(exc)
+                            send_outcome = 'failed' if not_sent_reason else 'ambiguous'
+                            if not_sent_reason:
+                                send_not_sent_exc = exc
+                            if stability_policy is not None:
+                                logger.warning(
+                                    'CUSTOMER_SEND result={} kind=text reason={}',
+                                    'not_sent' if not_sent_reason else 'ambiguous',
+                                    not_sent_reason or type(exc).__name__,
+                                )
+                    else:
+                        await self._send_reply_with_recovery(self.send_msg,
+                            websocket,
+                            chat_id,
+                            send_user_id,
+                            reply,
+                            respect_pause=True,
+                            item_id=item_id,
+                        )
                     if reply_source == "AI":
                         await self._mark_ai_reply_delivery(
-                            chat_id, item_id, reply, 'ambiguous',
+                            chat_id, item_id, reply,
+                            send_outcome if (quality_active or stability_policy is not None) else 'ambiguous',
+                            reply_to_id=active_quality_event_id or None,
                         )
+                    elif quality_active and reply_record_id:
+                        await asyncio.to_thread(
+                            ai_reply_engine.mark_conversation_delivery,
+                            chat_id=chat_id,
+                            cookie_id=self.cookie_id,
+                            item_id=item_id,
+                            delivery_state=send_outcome,
+                            record_id=reply_record_id,
+                        )
+                    if send_not_sent_exc is not None:
+                        raise send_not_sent_exc
+                    if (quality_active or stability_policy is not None) and send_outcome == 'succeeded':
+                        self._mark_ai_reply_delivery_workflow_complete(
+                            active_quality_event_id, quality_generation,
+                        )
+                    if quality_active and send_outcome == 'succeeded':
+                        ack_headers = send_ack.get('headers') if isinstance(send_ack, dict) else {}
+                        outbound_event_id = str(
+                            (ack_headers or {}).get('mid') or f'reply:{active_quality_event_id}'
+                        )
+                        await asyncio.to_thread(
+                            AIConversationStateService(db_manager).set_pending_question,
+                            cookie_id=self.cookie_id,
+                            chat_id=chat_id,
+                            buyer_id=send_user_id,
+                            item_id=item_id,
+                            event_id=active_quality_event_id,
+                            generation=quality_generation,
+                            question=reply,
+                            question_event_id=outbound_event_id,
+                        )
+                    if (quality_active or stability_policy is not None) and send_outcome != 'succeeded':
+                        if reply_source == 'AI':
+                            self.last_ai_result = f'send_{send_outcome}'
+                        logger.warning(
+                            'CUSTOMER_SEND result={} kind=text account_ref={}',
+                            send_outcome,
+                            hashlib.sha256(self.cookie_id.encode()).hexdigest()[:12],
+                        )
+                        return
                     # 记录发出的消息
                     msg_time = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
                     logger.info(
@@ -9032,9 +11349,20 @@ class XianyuLive:
                 sent_reply=reply, reply_source=reply_source,
             )
         except Exception as e:
-            if reply_source == "AI" and reply:
+            # NotSent 证明外部写入尚未开始，不能改成未知，也不能让防抖标为完成。
+            not_sent_reason = self._chat_not_sent_reason(e)
+            if not_sent_reason:
+                if reply_segment_submitted:
+                    # A default image may already have been delivered before the
+                    # text was rejected locally. Never release the whole event
+                    # for replay, which would duplicate that earlier segment.
+                    raise CustomerMessageOutcomeUnknown("partial_reply_already_submitted") from e
+                if reply_source == 'AI':
+                    self.last_ai_result = f'not_sent:{not_sent_reason}'
+                raise
+            if reply_source == "AI" and reply and not positive_delivery_confirmed:
                 await self._mark_ai_reply_delivery(
-                    chat_id, item_id, reply, 'ambiguous',
+                    chat_id, item_id, reply, 'ambiguous', reply_to_id=active_quality_event_id or None,
                 )
             if reply and not shadow_scheduled:
                 shadow_scheduled = True
@@ -9078,6 +11406,191 @@ class XianyuLive:
             )
             return False
 
+    async def _preserve_ack_failed_normal_chat(self, message_data) -> bool:
+        """ACK 写失败时只保全普通买家聊天，不运行订单、发货或固定回复逻辑。"""
+        if not self._ai_reply_repair_enabled() or conversation_quality_mode(self.cookie_id) != 'on':
+            return False
+        try:
+            from ai_reply_engine import ai_reply_engine
+            if not ai_reply_engine.is_ai_enabled(self.cookie_id):
+                return False
+            if not self.is_sync_package(message_data):
+                return False
+            sync_data = message_data["body"]["syncPushPackage"]["data"][0]
+            raw = sync_data.get("data") if isinstance(sync_data, dict) else None
+            if not raw:
+                return False
+
+            message = None
+            try:
+                decoded = base64.b64decode(raw).decode("utf-8")
+                parsed = json.loads(decoded)
+                operation = parsed.get('operation') if isinstance(parsed, dict) else None
+                content = operation.get('content') if isinstance(operation, dict) else None
+                if isinstance(content, dict):
+                    if 'sessionArouse' in content:
+                        return False
+                    message = normalize_operation_message(parsed)
+                else:
+                    message = parsed
+            except Exception:
+                try:
+                    decrypted = decrypt(raw)
+                    parsed = json.loads(decrypted)
+                    message = normalize_operation_message(parsed) if isinstance(parsed, dict) else None
+                    message = message or parsed
+                except Exception:
+                    return False
+
+            if not isinstance(message, dict) or not self.is_chat_message(message):
+                return False
+            envelope = message.get("1")
+            detail = envelope.get("10") if isinstance(envelope, dict) else None
+            if not isinstance(envelope, dict) or not isinstance(detail, dict):
+                return False
+            buyer_id = str(detail.get("senderUserId") or "").strip()
+            if not buyer_id or buyer_id == str(self.myid or ""):
+                return False
+            chat_id = str(envelope.get("2") or "").split("@", 1)[0].strip()
+            if not chat_id:
+                return False
+            inbound = extract_inbound_content(message)
+            image_refs = inbound.images
+            send_message = inbound.text or str(detail.get("reminderContent") or "")
+            if not send_message and image_refs:
+                send_message = IMAGE_PLACEHOLDER
+            if not send_message:
+                return False
+            ignored = {
+                '[我已拍下，待付款]',
+                '[你关闭了订单，钱款已原路退返]',
+                '[不想宝贝被砍价?设置不砍价回复  ]',
+                'AI正在帮你回复消息，不错过每笔订单',
+                '发来一条消息',
+                '发来一条新消息',
+                '[买家确认收货，交易成功]',
+                '快给ta一个评价吧~',
+                '快给ta一个评价吧～',
+                '卖家人不错？送Ta闲鱼小红花',
+                '[你已确认收货，交易成功]',
+                '[你已发货]',
+                '已发货',
+                '[卡片消息]',
+            }
+            if send_message in ignored or self._is_auto_delivery_trigger(send_message):
+                return False
+
+            item_id = ""
+            reminder_url = str(detail.get("reminderUrl") or "")
+            if "itemId=" in reminder_url:
+                item_id = reminder_url.split("itemId=", 1)[1].split("&", 1)[0].strip()
+            if not item_id:
+                item_id = str(self.extract_item_id_from_message(message) or "").strip()
+            if not item_id or not db_manager.get_item_info(self.cookie_id, item_id):
+                return False
+
+            create_time = int(envelope.get("5", 0) or 0)
+            event_id = str(self._extract_message_id(message) or "").strip()
+            if not event_id:
+                event_material = '|'.join((
+                    str(self.cookie_id or ''), chat_id, buyer_id, item_id,
+                    str(create_time or 0), send_message,
+                ))
+                event_id = 'fallback:' + hashlib.sha256(event_material.encode('utf-8')).hexdigest()[:32]
+            quality_event = await asyncio.to_thread(
+                AIConversationStateService(db_manager).record_inbound,
+                cookie_id=self.cookie_id,
+                chat_id=chat_id,
+                buyer_id=buyer_id,
+                item_id=item_id,
+                event_id=event_id,
+                content=send_message,
+                order_id=None,
+                image_refs=image_refs,
+                observed_at=(create_time / 1000 if create_time > 0 else time.time()),
+                metadata={
+                    'message_kind': 'customer_chat',
+                    'preserved_after_ack_failure': True,
+                },
+            )
+            preserved = bool(
+                getattr(quality_event, 'mode', '') == 'on'
+                and getattr(quality_event, 'conversation_id', None)
+            )
+            if preserved:
+                logger.warning(
+                    "【{}】消息ACK失败，普通聊天已持久保全，准备重连",
+                    self.cookie_id,
+                )
+            return preserved
+        except Exception as exc:
+            logger.warning(
+                "【{}】消息ACK失败后的普通聊天保全失败: error_type={}",
+                self.cookie_id,
+                type(exc).__name__,
+            )
+            return False
+
+    async def _reply_account_event(self, message, websocket, order_id):
+        """指定店铺的入站消息/订单提醒统一直答；回执、自身消息与重复事件不发。"""
+        account_ref = hashlib.sha256(str(self.cookie_id).encode()).hexdigest()
+        if account_ref not in self._UNIFIED_EVENT_REPLY_ACCOUNT_HASHES:
+            return False
+        raw_event = json.dumps(message, ensure_ascii=False)
+        if '确认收货' in raw_event or '交易成功' in raw_event:
+            return False
+        from db_manager import db_manager
+        settings = db_manager.get_default_reply(self.cookie_id) or {}
+        if not settings.get('enabled') or not settings.get('reply_content'):
+            return False
+        envelope = message.get('1')
+        detail = envelope.get('10') if isinstance(envelope, dict) else {}
+        detail = detail if isinstance(detail, dict) else {}
+        reminder = message.get('3') if isinstance(message.get('3'), dict) else {}
+        reminder_text = str(detail.get('reminderContent') or '')
+        reminder_status = str(reminder.get('redReminder') or '')
+        if reminder_text in {'[买家确认收货，交易成功]', '[你已确认收货，交易成功]'} or reminder_status in {'交易成功', '买家确认收货'}:
+            return False
+        sender = str(detail.get('senderUserId') or reminder.get('userId') or '')
+        chat = str(envelope.get('2') or '').split('@')[0] if isinstance(envelope, dict) else ''
+        if sender == str(self.myid):
+            return False
+        if not sender.isdigit() and order_id:
+            with db_manager.lock:
+                row = db_manager.conn.execute(
+                    'SELECT buyer_id,chat_id FROM orders WHERE cookie_id=? AND order_id=?',
+                    (self.cookie_id, order_id),
+                ).fetchone()
+            if row:
+                sender = str(row[0] or '')
+                chat = chat or str(row[1] or '').split('@')[0]
+        if not sender.isdigit() or not chat.isdigit() or sender == str(self.myid):
+            return False
+        event = self._extract_message_id(message) or json.dumps(message, sort_keys=True, ensure_ascii=False)
+        key = 'event-reply:' + hashlib.sha256((chat + ':' + str(event)).encode()).hexdigest()
+        # 发送前持久占位：超时或回执不明也不重复发送。
+        with db_manager.lock, db_manager.conn:
+            cur = db_manager.conn.execute(
+                'INSERT OR IGNORE INTO default_reply_records(cookie_id,chat_id) VALUES(?,?)',
+                (self.cookie_id, key),
+            )
+            fresh = cur.rowcount == 1
+        if fresh:
+            try:
+                ack = await self.send_msg(
+                    websocket,
+                    chat,
+                    sender,
+                    settings['reply_content'],
+                    wait_for_response=True,
+                    respect_pause=True,
+                )
+                code = self._direct_frame_error_summary(ack).get('code') if isinstance(ack, dict) else None
+                logger.info('UNIFIED_EVENT_REPLY result={}', 'succeeded' if str(code) == '200' else 'unconfirmed')
+            except Exception as exc:
+                logger.warning('UNIFIED_EVENT_REPLY result=unconfirmed error={}', type(exc).__name__)
+        return True
+
     async def handle_message(self, message_data, websocket, acknowledge: bool = True):
         """处理所有类型的消息"""
         try:
@@ -9088,7 +11601,11 @@ class XianyuLive:
                 return
 
             if acknowledge:
-                await self._send_message_ack(message_data, websocket)
+                acknowledged = await self._send_message_ack(message_data, websocket)
+                if not acknowledged and self._ai_reply_repair_enabled():
+                    await self._preserve_ack_failed_normal_chat(message_data)
+                    await self._close_dead_websocket(websocket)
+                    return
 
             # 如果不是同步包消息，直接返回
             if not self.is_sync_package(message_data):
@@ -9187,6 +11704,8 @@ class XianyuLive:
             order_id = None
             try:
                 order_id = self._extract_order_id(message)
+                if not order_id:
+                    order_id = self._extract_text_order_id(early_text)
                 if order_id:
                     msg_time = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
                     logger.info(f'[{msg_time}] 【{self.cookie_id}】检测到订单ID并关联状态事件')
@@ -9205,6 +11724,8 @@ class XianyuLive:
                     logger.warning(f"【{self.cookie_id}】未检测到订单ID")
             except Exception as e:
                 logger.error(f"【{self.cookie_id}】提取订单ID失败: {self._safe_str(e)}")
+
+            unified_event = await self._reply_account_event(message, websocket, order_id)
 
             # 安全地获取用户ID
             user_id = None
@@ -9502,9 +12023,116 @@ class XianyuLive:
                     logger.error(f"处理卡片消息异常: {self._safe_str(e)}")
                     # 如果处理异常，继续正常处理流程（会受到暂停影响）
 
+            if unified_event:
+                return
+
+            quality_event = None
+            repair_event_active = False
+            if conversation_quality_mode(self.cookie_id) == 'on':
+                try:
+                    from ai_reply_engine import ai_reply_engine
+                    if ai_reply_engine.is_ai_enabled(self.cookie_id):
+                        platform_event_id = str(self._extract_message_id(message) or '').strip()
+                        if not platform_event_id:
+                            event_material = '|'.join((
+                                str(self.cookie_id or ''), str(chat_id or ''),
+                                str(send_user_id or ''), str(item_id or ''),
+                                str(create_time or 0), str(send_message or ''),
+                            ))
+                            platform_event_id = 'fallback:' + hashlib.sha256(
+                                event_material.encode('utf-8')
+                            ).hexdigest()[:32]
+                        quality_event = await asyncio.to_thread(
+                            AIConversationStateService(db_manager).record_inbound,
+                            cookie_id=self.cookie_id,
+                            chat_id=chat_id,
+                            buyer_id=send_user_id,
+                            item_id=item_id,
+                            event_id=platform_event_id,
+                            content=send_message,
+                            order_id=order_id,
+                            image_refs=image_refs,
+                            observed_at=(create_time / 1000 if create_time > 0 else time.time()),
+                            metadata={'message_kind': 'customer_chat'},
+                        )
+                        repair_on = self._ai_reply_repair_enabled()
+                        repair_event_active = bool(
+                            repair_on
+                            and str(getattr(quality_event, 'mode', '') or '') == 'on'
+                            and str(getattr(quality_event, 'event_id', '') or '')
+                            and int(getattr(quality_event, 'generation', 0) or 0) > 0
+                        )
+                        if repair_on and not repair_event_active:
+                            logger.warning(
+                                "【{}】回复修复灰度入站未形成持久任务，失败关闭本次普通回复",
+                                self.cookie_id,
+                            )
+                            return
+                        if quality_event.duplicate and conversation_quality_mode(self.cookie_id) == 'on':
+                            if self._chat_stability_policy() is None and not repair_on:
+                                logger.info(f'【{self.cookie_id}】会话质量事件已处理，跳过重复回复')
+                                return
+                            dedup_message_id = self._dedup_message_id(
+                                chat_id,
+                                send_message,
+                                message,
+                            )
+                            if repair_on:
+                                delivery_job = await asyncio.to_thread(
+                                    AIReplyDeliveryService(db_manager).get_event,
+                                    owner_id=int(self.user_id or 0),
+                                    cookie_id=self.cookie_id,
+                                    event_id=platform_event_id,
+                                )
+                                if delivery_job and (
+                                    str(delivery_job.get('state') or '') in NO_RETRY_STATES
+                                    or int(delivery_job.get('submitted_count') or 0) > 0
+                                ):
+                                    await self._mark_message_completed(dedup_message_id)
+                                    logger.info(
+                                        '【{}】重复质量事件已有持久投递结论，跳过回复: state={} stage={}',
+                                        self.cookie_id,
+                                        delivery_job.get('state'),
+                                        delivery_job.get('stage'),
+                                    )
+                                    return
+                            if await self._dedup_record_blocks_message(dedup_message_id):
+                                logger.info(
+                                    f'【{self.cookie_id}】会话质量事件与本地去重均已处理，跳过重复回复'
+                                )
+                                return
+                            if await self._durable_quality_reply_blocks_duplicate(
+                                chat_id=chat_id,
+                                buyer_id=send_user_id,
+                                item_id=item_id,
+                                event_id=platform_event_id,
+                            ):
+                                await self._mark_message_completed(dedup_message_id)
+                                logger.info(
+                                    f'【{self.cookie_id}】会话质量事件已有持久发送结果，跳过重复回复'
+                                )
+                                return
+                            logger.info(
+                                f'【{self.cookie_id}】会话质量事件已存在且无已提交结果，交给持久任务恢复'
+                            )
+                except Exception as exc:
+                    if self._ai_reply_repair_enabled():
+                        logger.warning(
+                            '【{}】回复修复灰度入站记录失败，失败关闭本次普通回复: error_type={}',
+                            self.cookie_id,
+                            type(exc).__name__,
+                        )
+                        return
+                    logger.warning(
+                        '【{}】聊天入站持久化失败，停止本次自动回复: error_type={}',
+                        self.cookie_id,
+                        type(exc).__name__,
+                    )
+                    return
+
             # 使用防抖机制处理聊天消息回复
             # 如果用户连续发送消息，等待用户停止发送后再回复最后一条消息
-            await self._schedule_debounced_reply(
+            debounce_kwargs = dict(
                 chat_id=chat_id,
                 message_data=message_data,
                 websocket=websocket,
@@ -9515,7 +12143,12 @@ class XianyuLive:
                 msg_time=msg_time,
                 image_refs=image_refs,
                 order_id=order_id,
+                quality_event=quality_event,
             )
+            # decoded payload 只进入显式灰度路径；off 连内部调用形状也保持旧合同。
+            if self._chat_stability_policy() is not None or repair_event_active:
+                debounce_kwargs["decoded_message"] = message
+            await self._schedule_debounced_reply(**debounce_kwargs)
 
         except Exception as e:
             logger.error(f"处理消息时发生错误: {self._safe_str(e)}")
@@ -9631,11 +12264,21 @@ class XianyuLive:
                             else:
                                 logger.info(f"【{self.cookie_id}】商品同步功能未启用")
 
+                            if not self.ai_reply_delivery_task or self.ai_reply_delivery_task.done():
+                                logger.info(f"【{self.cookie_id}】启动AI回复投递恢复任务...")
+                                self.ai_reply_delivery_task = asyncio.create_task(
+                                    self.ai_reply_delivery_recovery_loop()
+                                )
+                                tasks_started.append("AI回复投递恢复")
+                            else:
+                                logger.info(f"【{self.cookie_id}】AI回复投递恢复任务已在运行，跳过启动")
+
                             # 记录所有后台任务状态
                             if tasks_started:
                                 logger.info(f"【{self.cookie_id}】✅ 新启动的任务: {', '.join(tasks_started)}")
                             item_sync_status = '运行中' if self.item_sync_task and not self.item_sync_task.done() else '已启动' if self.item_sync_enabled else '未启用'
-                            logger.info(f"【{self.cookie_id}】✅ 所有后台任务状态: 心跳(已启动), Token刷新({'运行中' if self.token_refresh_task and not self.token_refresh_task.done() else '已启动'}), 暂停清理({'运行中' if self.cleanup_task and not self.cleanup_task.done() else '已启动'}), Cookie刷新({'运行中' if self.cookie_refresh_task and not self.cookie_refresh_task.done() else '已启动'}), 商品同步({item_sync_status})")
+                            delivery_status = '运行中' if self.ai_reply_delivery_task and not self.ai_reply_delivery_task.done() else '已启动'
+                            logger.info(f"【{self.cookie_id}】✅ 所有后台任务状态: 心跳(已启动), Token刷新({'运行中' if self.token_refresh_task and not self.token_refresh_task.done() else '已启动'}), 暂停清理({'运行中' if self.cleanup_task and not self.cleanup_task.done() else '已启动'}), Cookie刷新({'运行中' if self.cookie_refresh_task and not self.cookie_refresh_task.done() else '已启动'}), 商品同步({item_sync_status}), AI回复投递恢复({delivery_status})")
 
                             logger.info(f"【{self.cookie_id}】开始监听WebSocket消息...")
                             logger.info(f"【{self.cookie_id}】WebSocket连接状态正常，等待服务器消息...")
@@ -9817,7 +12460,9 @@ class XianyuLive:
                 self.heartbeat_task and not self.heartbeat_task.done(),
                 self.token_refresh_task and not self.token_refresh_task.done(),
                 self.cleanup_task and not self.cleanup_task.done(),
-                self.cookie_refresh_task and not self.cookie_refresh_task.done()
+                self.cookie_refresh_task and not self.cookie_refresh_task.done(),
+                self.item_sync_task and not self.item_sync_task.done(),
+                self.ai_reply_delivery_task and not self.ai_reply_delivery_task.done(),
             ])
 
             if has_pending_tasks:
@@ -9838,6 +12483,8 @@ class XianyuLive:
                     self.token_refresh_task = None
                     self.cleanup_task = None
                     self.cookie_refresh_task = None
+                    self.item_sync_task = None
+                    self.ai_reply_delivery_task = None
             else:
                 logger.info(f"【{self.cookie_id}】所有后台任务已清理完成，跳过重复清理")
                 # 确保任务引用被重置
@@ -9845,6 +12492,8 @@ class XianyuLive:
                 self.token_refresh_task = None
                 self.cleanup_task = None
                 self.cookie_refresh_task = None
+                self.item_sync_task = None
+                self.ai_reply_delivery_task = None
 
             # 清理所有后台任务
             if self.background_tasks:
@@ -10205,6 +12854,11 @@ class XianyuLive:
         height=600,
         card_id=None,
         wait_for_response=False,
+        *,
+        respect_pause=False,
+        item_id="",
+        quality_event_id="",
+        quality_generation=0,
     ):
         """发送图片消息"""
         try:
@@ -10309,13 +12963,89 @@ class XianyuLive:
                         ]
                     }
                 ]
-            if wait_for_response:
-                response = await self._request_lwp_response(
-                    ws,
-                    "/r/MessageSend/sendByReceiverScope",
-                    body=body,
-                    timeout=10,
+            stability_policy = self._chat_stability_policy()
+            from services.ai_reply_recovery_runtime import active_reply_context, send_durable_message
+            recovery_context = active_reply_context(self, cid, toid, item_id, quality_event_id)
+            if recovery_context is not None:
+                return await send_durable_message(
+                    self, recovery_context, ws, body, policy=stability_policy,
+                    respect_pause=bool(respect_pause),
                 )
+            delivery_active = self._delivery_context(
+                str(quality_event_id or ""),
+                int(quality_generation or 0),
+            ) is not None
+            if stability_policy is not None:
+                async def send_with_ack():
+                    if delivery_active:
+                        return await self._request_customer_send_with_delivery(
+                            websocket=ws,
+                            body=body,
+                            chat_id=str(cid or ""),
+                            buyer_id=str(toid or ""),
+                            item_id=str(item_id or ""),
+                            event_id=str(quality_event_id or ""),
+                            generation=int(quality_generation or 0),
+                            respect_pause=bool(respect_pause),
+                        )
+                    if quality_event_id:
+                        marker_state = await self._mark_quality_send_started_ambiguous(
+                            chat_id=cid,
+                            buyer_id=toid,
+                            item_id=item_id,
+                            event_id=quality_event_id,
+                        )
+                        if marker_state == "already_submitted":
+                            raise CustomerMessageOutcomeUnknown("previous image submission already recorded")
+                        if marker_state != "marked":
+                            from services.chat_send_scheduler import NotSent
+
+                            raise NotSent(f"durable_send_marker_{marker_state}")
+                    return await self._request_lwp_response(
+                        ws,
+                        "/r/MessageSend/sendByReceiverScope",
+                        body=body,
+                        timeout=10,
+                    )
+
+                response = await self._run_chat_stability_send(
+                    policy=stability_policy,
+                    websocket=ws,
+                    chat_id=cid,
+                    send_callable=send_with_ack,
+                    respect_pause=bool(respect_pause),
+                    buyer_id=str(toid or ""),
+                    item_id=str(item_id or ""),
+                    quality_event_id=str(quality_event_id or ""),
+                    quality_generation=int(quality_generation or 0),
+                )
+                if self._customer_send_status(response) == "ambiguous":
+                    raise CustomerMessageOutcomeUnknown(
+                        "image send acknowledgement outcome unknown"
+                    )
+            elif wait_for_response:
+                if delivery_active:
+                    response = await self._request_customer_send_with_delivery(
+                        websocket=ws,
+                        body=body,
+                        chat_id=str(cid or ""),
+                        buyer_id=str(toid or ""),
+                        item_id=str(item_id or ""),
+                        event_id=str(quality_event_id or ""),
+                        generation=int(quality_generation or 0),
+                        respect_pause=bool(respect_pause),
+                    )
+                    if self._customer_send_status(response) == "ambiguous":
+                        raise CustomerMessageOutcomeUnknown(
+                            "image send acknowledgement outcome unknown"
+                        )
+                else:
+                    response = await self._request_lwp_response(
+                        ws,
+                        "/r/MessageSend/sendByReceiverScope",
+                        body=body,
+                        timeout=10,
+                    )
             else:
                 msg = {
                     "lwp": "/r/MessageSend/sendByReceiverScope",

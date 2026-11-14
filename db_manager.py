@@ -20,7 +20,12 @@ from typing import List, Tuple, Dict, Optional, Any, Sequence, Iterable
 from zoneinfo import ZoneInfo
 from loguru import logger
 
-from schema_migrations import MigrationRunner, get_schema_version
+from schema_migrations import (
+    AI_FAQ_ENTRIES_INDEX_SQL,
+    AI_FAQ_ENTRIES_TABLE_SQL,
+    MigrationRunner,
+    get_schema_version,
+)
 from security_utils import (
     ACCOUNT_PASSWORD_ENCRYPTION_VERSION,
     PASSWORD_HASH_VERSION,
@@ -55,6 +60,7 @@ from account_session_refresh import (
     supports_automatic_refresh,
 )
 from client_browser_login import (
+    CLIENT_RENEWAL_ACTION_GRACE_SECONDS,
     RENEWAL_TASK_TTL_SECONDS,
     ClientBrowserError,
     normalize_browser_family,
@@ -476,6 +482,7 @@ class DBManager:
                 is_default BOOLEAN DEFAULT FALSE,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                vision_model TEXT NOT NULL DEFAULT '',
                 FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
                 UNIQUE(user_id, name)
             )
@@ -557,6 +564,10 @@ class DBManager:
             CREATE INDEX IF NOT EXISTS idx_ai_item_knowledge_versions
             ON ai_item_knowledge_versions(cookie_id, item_id, version DESC)
             ''')
+
+            # FAQ 直答条目（问法 × 订单阶段 → 答案）；DDL 与迁移 2026090201 共用同一份常量
+            cursor.execute(AI_FAQ_ENTRIES_TABLE_SQL)
+            cursor.execute(AI_FAQ_ENTRIES_INDEX_SQL)
 
             # 创建AI商品信息缓存表
             cursor.execute('''
@@ -4017,13 +4028,29 @@ class DBManager:
                 raise ClientBrowserError(
                     "续期任务已领取", error_code="renewal_task_already_claimed", http_status=409
                 )
-            cursor.execute(
-                "UPDATE client_renewal_tasks SET state = 'claimed', claimed_at = ?, "
-                "updated_at = ?, encrypted_payload_json = '' WHERE task_id = ? "
-                "AND state = 'pending'",
-                (claimed_at, claimed_at, task_id),
-            )
+            payload = self._mark_renewal_task_claimed(cursor, task_id, row, claimed_at)
             self.conn.commit()
+        return payload
+
+    def _mark_renewal_task_claimed(
+        self,
+        cursor: sqlite3.Cursor,
+        task_id: str,
+        row: Sequence[Any],
+        claimed_at: float,
+    ) -> Dict[str, Any]:
+        """在调用方已开启的事务内把任务置为 claimed 并组装返回体（自身不提交）。
+
+        row 取自 client_renewal_tasks 的
+        (cookie_id, state, public_context_json, encrypted_payload_json, expires_at)。
+        清空 encrypted_payload_json 是「单次领取」不变量：密文只交付一次。
+        """
+        cursor.execute(
+            "UPDATE client_renewal_tasks SET state = 'claimed', claimed_at = ?, "
+            "updated_at = ?, encrypted_payload_json = '' WHERE task_id = ? "
+            "AND state = 'pending'",
+            (claimed_at, claimed_at, task_id),
+        )
         return {
             "task_id": task_id,
             "account_id": row[0],
@@ -4040,32 +4067,166 @@ class DBManager:
         device_id: str,
         now: Optional[float] = None,
     ) -> Optional[Dict[str, Any]]:
+        """清扫过期任务、选取并领取下一条待办任务——全部在同一个事务内完成。
+
+        清扫、选取、领取必须同事务：拆开写会在清扫无命中时留下悬空事务，
+        随后的 BEGIN IMMEDIATE 直接抛 "cannot start a transaction within a
+        transaction"（2026-08-31 P0），也会给选取与领取之间留下抢占窗口。
+        """
         current_time = time.time() if now is None else float(now)
         normalized_device_id = normalize_device_id(device_id)
         with self.lock:
-            expired = self.conn.execute(
-                "UPDATE client_renewal_tasks SET state = 'expired', "
-                "completed_at = ?, updated_at = ?, encrypted_payload_json = '', "
-                "error_code = 'task_expired' WHERE user_id = ? AND device_id = ? "
-                "AND state = 'pending' AND expires_at <= ?",
-                (current_time, current_time, int(user_id), normalized_device_id, current_time),
-            )
-            row = self.conn.execute(
-                "SELECT task_id FROM client_renewal_tasks WHERE user_id = ? "
-                "AND device_id = ? AND state = 'pending' AND expires_at > ? "
-                "ORDER BY created_at, task_id LIMIT 1",
-                (int(user_id), normalized_device_id, current_time),
-            ).fetchone()
-            if expired.rowcount:
+            cursor = self.conn.cursor()
+            cursor.execute("BEGIN IMMEDIATE")
+            try:
+                cursor.execute(
+                    "UPDATE client_renewal_tasks SET state = 'expired', "
+                    "completed_at = ?, updated_at = ?, encrypted_payload_json = '', "
+                    "error_code = 'task_expired' WHERE user_id = ? AND device_id = ? "
+                    "AND state = 'pending' AND expires_at <= ?",
+                    (
+                        current_time, current_time,
+                        int(user_id), normalized_device_id, current_time,
+                    ),
+                )
+                # 密文为空说明该行已被领取过（异常残留），跳过它继续找下一条，
+                # 而不是让整次轮询失败。
+                row = cursor.execute(
+                    "SELECT task_id, cookie_id, state, public_context_json, "
+                    "encrypted_payload_json, expires_at FROM client_renewal_tasks "
+                    "WHERE user_id = ? AND device_id = ? AND state = 'pending' "
+                    "AND expires_at > ? AND encrypted_payload_json != '' "
+                    "ORDER BY created_at, task_id LIMIT 1",
+                    (int(user_id), normalized_device_id, current_time),
+                ).fetchone()
+                payload = None
+                if row:
+                    payload = self._mark_renewal_task_claimed(
+                        cursor, row[0], row[1:], current_time,
+                    )
+            except BaseException:
+                self.conn.rollback()
+                raise
+            self.conn.commit()
+        return payload
+
+    def commit_validated_client_renewal(
+        self,
+        expected: Dict[str, Any],
+        *,
+        cookie_value: str,
+        browser_user_agent: str,
+    ) -> Dict[str, Any]:
+        """Atomically accept a validated renewal and finish its one-time task.
+
+        Runtime handoff happens afterwards. Once accepted, task expiration or
+        cancellation cannot turn a committed credential update into a failure.
+        The snapshot is internal credential material and must never be logged.
+        """
+        with self.lock:
+            if self.conn.in_transaction:
+                return {"state": "error", "reason": "renewal_transaction_busy"}
+            try:
+                self.conn.execute("BEGIN IMMEDIATE")
+                account_id = expected["account_id"]
+                owner = int(expected["user_id"])
+                renewal = expected["renewal_task"]
+                current = self.get_cookie_details(account_id) or {}
+                if (
+                    current.get("user_id") != owner
+                    or str(current.get("xianyu_unb") or "") != expected["unb"]
+                    or self._extract_cookie_unb(cookie_value) != expected["unb"]
+                    or current.get("cookie_revision") != expected["cookie_revision"]
+                    or str(current.get("value") or "") != expected["cookie_value"]
+                    or current.get("last_login_at") != expected["last_login_at"]
+                    or str(current.get("browser_user_agent") or "") != expected["browser_user_agent"]
+                    or self.get_account_proxy_config(account_id) != expected["probe_context"]["proxy"]
+                ):
+                    self.conn.rollback()
+                    return {"state": "superseded", "reason": "session_changed_during_validation"}
+                task = self.get_client_renewal_task(
+                    user_id=owner, device_id=renewal["device_id"], task_id=renewal["task_id"],
+                ) or {}
+                # Match the deployed set_client_renewal_task_state validity
+                # contract without depending on an unpublished convenience getter.
+                now = time.time()
+                active = self.conn.execute(
+                    "SELECT task_id FROM client_renewal_tasks WHERE cookie_id=? AND user_id=? "
+                    "AND ((state IN ('pending','claimed') AND expires_at>?) "
+                    "OR (state IN ('action_required','validating') AND updated_at>?)) "
+                    "ORDER BY created_at DESC, task_id LIMIT 1",
+                    (account_id, owner, now, now - 900),
+                ).fetchone()
+                device = self.get_client_browser_device(
+                    user_id=owner, device_id=renewal["device_id"],
+                ) or {}
+                binding = self.conn.execute(
+                    "SELECT 1 FROM account_renewal_bindings WHERE cookie_id=? AND user_id=? "
+                    "AND device_id=? AND revoked_at IS NULL",
+                    (account_id, owner, renewal["device_id"]),
+                ).fetchone()
+                if (
+                    task.get("account_id") != account_id
+                    or task.get("state") != renewal["expected_state"]
+                    or not active or active[0] != renewal["task_id"]
+                    or not device or device.get("revoked") or not binding
+                ):
+                    self.conn.rollback()
+                    return {"state": "superseded", "reason": "renewal_task_already_updated"}
+                now = time.time()
+                cursor = self.conn.execute(
+                    "UPDATE client_renewal_tasks SET state='success', completed_at=?, updated_at=?, "
+                    "encrypted_payload_json='', error_code='' "
+                    "WHERE task_id=? AND user_id=? AND device_id=? AND state=?",
+                    (now, now, renewal["task_id"], owner, renewal["device_id"], renewal["expected_state"]),
+                )
+                if cursor.rowcount != 1:
+                    raise RuntimeError("renewal_task_commit_conflict")
+                revision = int(expected["cookie_revision"]) + (cookie_value != expected["cookie_value"])
+                cursor = self.conn.execute(
+                    "UPDATE cookies SET value=?, cookie_revision=?, browser_user_agent=?, "
+                    "login_method='password', last_login_at=?, last_validated_at=?, last_expired_at=NULL "
+                    "WHERE id=? AND user_id=? AND cookie_revision=?",
+                    (cookie_value, revision, str(browser_user_agent or current.get("browser_user_agent") or "")[:1000],
+                     now, now, account_id, owner, expected["cookie_revision"]),
+                )
+                if cursor.rowcount != 1:
+                    raise RuntimeError("renewal_cookie_commit_conflict")
                 self.conn.commit()
+                return {"state": "committed", "cookie_revision": revision, "reason": ""}
+            except Exception as exc:
+                self.conn.rollback()
+                logger.error("续期原子提交失败: error_type={}", type(exc).__name__)
+                return {"state": "error", "reason": "renewal_commit_failed"}
+
+    def get_active_client_renewal_task(
+        self,
+        cookie_id: str,
+        now: Optional[float] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """返回该账号仍在进行中的客户端续期任务，没有则 None（只读，不写库）。
+
+        这是「账号是否正在由用户本机的浏览器插件续期」的唯一事实来源：
+        续期期间服务端不会有 worker，不能拿 active_refresh_registry 判断。
+        """
+        current_time = time.time() if now is None else float(now)
+        with self.lock:
+            row = self.conn.execute(
+                "SELECT task_id, state, expires_at, updated_at "
+                "FROM client_renewal_tasks WHERE cookie_id = ? AND state IN "
+                "('pending', 'claimed', 'action_required', 'validating') "
+                "AND expires_at + (CASE WHEN state = 'action_required' THEN ? ELSE 0 END) > ? "
+                "ORDER BY created_at DESC, task_id LIMIT 1",
+                (cookie_id, CLIENT_RENEWAL_ACTION_GRACE_SECONDS, current_time),
+            ).fetchone()
         if not row:
             return None
-        return self.claim_client_renewal_task(
-            user_id=user_id,
-            device_id=normalized_device_id,
-            task_id=row[0],
-            now=current_time,
-        )
+        return {
+            "task_id": row[0],
+            "state": row[1],
+            "expires_at": row[2],
+            "updated_at": row[3],
+        }
 
     def set_client_renewal_task_state(
         self,
@@ -4592,6 +4753,7 @@ class DBManager:
                                 'model_name': result[1] or profile['default_model'],
                                 'api_key': profile['api_key'],
                                 'base_url': profile['base_url'],
+                                'vision_model': profile.get('vision_model', ''),
                                 'max_discount_percent': result[4],
                                 'max_discount_amount': result[5],
                                 'max_bargain_rounds': result[6],
@@ -4623,6 +4785,7 @@ class DBManager:
                                 'model_name': site_model,
                                 'api_key': site_profile['api_key'],
                                 'base_url': site_base_url,
+                                'vision_model': site_profile.get('vision_model', ''),
                                 'api_key_source': 'site',
                                 'max_discount_percent': result[4],
                                 'max_discount_amount': result[5],
@@ -4643,6 +4806,8 @@ class DBManager:
                         'model_name': use_model,
                         'api_key': use_api_key,
                         'base_url': use_base_url,
+                        # 未绑定平台配置的账号没有视觉模型来源，留空即带图请求直接降级。
+                        'vision_model': '',
                         'max_discount_percent': result[4],
                         'max_discount_amount': result[5],
                         'max_bargain_rounds': result[6],
@@ -4661,6 +4826,7 @@ class DBManager:
                             'model_name': site_profile['default_model'],
                             'api_key': site_profile['api_key'],
                             'base_url': site_profile['base_url'],
+                            'vision_model': site_profile.get('vision_model', ''),
                             'api_key_source': 'site',
                             'max_discount_percent': 10,
                             'max_discount_amount': 100,
@@ -4674,6 +4840,7 @@ class DBManager:
                         'model_name': system_model,
                         'api_key': system_api_key,
                         'base_url': system_base_url,
+                        'vision_model': '',
                         'max_discount_percent': 10,
                         'max_discount_amount': 100,
                         'max_bargain_rounds': 3,
@@ -4688,6 +4855,7 @@ class DBManager:
                     'model_name': 'deepseek-v4-flash',
                     'api_key': '',
                     'base_url': 'https://api.deepseek.com',
+                    'vision_model': '',
                     'max_discount_percent': 10,
                     'max_discount_amount': 100,
                     'max_bargain_rounds': 3,
@@ -4767,6 +4935,8 @@ class DBManager:
                 'max_discount_amount': row['max_discount_amount'],
                 'max_bargain_rounds': row['max_bargain_rounds'],
                 'custom_prompts': row['custom_prompts'],
+                # 基础值保证三个分支都带该键；有平台配置的分支下面会覆盖。
+                'vision_model': '',
             }
             if profile:
                 settings.update({
@@ -4776,6 +4946,7 @@ class DBManager:
                     'provider_status': profile['verification_status'],
                     'model_name': row['model_name'] or profile['default_model'],
                     'base_url': profile['base_url'],
+                    'vision_model': profile.get('vision_model', ''),
                     'api_key_source': 'provider',
                     'api_key_masked': profile.get('api_key_masked', ''),
                     'has_effective_api_key': bool(profile.get('api_key_configured')),
@@ -4795,6 +4966,7 @@ class DBManager:
                     'provider_status': site_profile['verification_status'],
                     'model_name': site_model,
                     'base_url': site_base_url,
+                    'vision_model': site_profile.get('vision_model', ''),
                     'api_key_source': 'site',
                     'api_key_masked': site_profile.get('api_key_masked', ''),
                     'has_effective_api_key': True,
@@ -4851,6 +5023,9 @@ class DBManager:
             'api_key_masked': mask_provider_key(api_key),
             'created_at': row[14],
             'updated_at': row[15],
+            # vision_model 只能追加在各 SELECT 的末尾：本函数按位置取列，
+            # 插到中间会让 default_model 之后的字段整体错位且不报错。
+            'vision_model': row[16] or '',
         }
         if include_secret:
             profile['api_key'] = api_key
@@ -4870,8 +5045,8 @@ class DBManager:
                 INSERT INTO ai_provider_profiles
                 (user_id, name, provider_type, preset, base_url, api_key_encrypted,
                  default_model, models_cache, models_cached_at, verification_status,
-                 verification_message, last_verified_at, is_default)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 verification_message, last_verified_at, is_default, vision_model)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ''', (
                     user_id,
                     str(data.get('name') or '').strip(),
@@ -4886,6 +5061,8 @@ class DBManager:
                     data.get('verification_message', ''),
                     data.get('last_verified_at'),
                     int(bool(data.get('is_default'))),
+                    # 留空是合法语义（该平台无视觉），不套用 default_model 的预设回退。
+                    str(data.get('vision_model') or '').strip(),
                 ))
                 self.conn.commit()
                 return int(cursor.lastrowid)
@@ -4898,7 +5075,8 @@ class DBManager:
             rows = self.conn.execute('''
                 SELECT id, user_id, name, provider_type, preset, base_url, api_key_encrypted,
                        default_model, models_cache, models_cached_at, verification_status,
-                       verification_message, last_verified_at, is_default, created_at, updated_at
+                       verification_message, last_verified_at, is_default, created_at, updated_at,
+                       vision_model
                 FROM ai_provider_profiles WHERE user_id = ?
                 ORDER BY is_default DESC, name COLLATE NOCASE
             ''', (user_id,)).fetchall()
@@ -4911,7 +5089,8 @@ class DBManager:
             row = self.conn.execute('''
                 SELECT id, user_id, name, provider_type, preset, base_url, api_key_encrypted,
                        default_model, models_cache, models_cached_at, verification_status,
-                       verification_message, last_verified_at, is_default, created_at, updated_at
+                       verification_message, last_verified_at, is_default, created_at, updated_at,
+                       vision_model
                 FROM ai_provider_profiles WHERE id = ? AND user_id = ?
             ''', (profile_id, user_id)).fetchone()
             return self._serialize_ai_provider_profile(row, include_secret) if row else None
@@ -4940,7 +5119,7 @@ class DBManager:
                 SELECT p.id, p.user_id, p.name, p.provider_type, p.preset, p.base_url,
                        p.api_key_encrypted, p.default_model, p.models_cache, p.models_cached_at,
                        p.verification_status, p.verification_message, p.last_verified_at,
-                       p.is_default, p.created_at, p.updated_at
+                       p.is_default, p.created_at, p.updated_at, p.vision_model
                 FROM ai_provider_profiles p
                 JOIN users u ON u.id = p.user_id
                 WHERE lower(u.username) = 'admin'
@@ -4995,7 +5174,8 @@ class DBManager:
                     name = ?, provider_type = ?, preset = ?, base_url = ?, api_key_encrypted = ?,
                     default_model = ?, models_cache = ?, models_cached_at = ?,
                     verification_status = ?, verification_message = ?,
-                    last_verified_at = ?, is_default = ?, updated_at = CURRENT_TIMESTAMP
+                    last_verified_at = ?, is_default = ?, vision_model = ?,
+                    updated_at = CURRENT_TIMESTAMP
                 WHERE id = ? AND user_id = ?
             ''', (
                 str(data.get('name', current['name'])).strip(), provider_type, preset, base_url,
@@ -5004,7 +5184,9 @@ class DBManager:
                 'unverified' if sensitive_changed else current['verification_status'],
                 '' if sensitive_changed else current['verification_message'],
                 None if sensitive_changed else current['last_verified_at'],
-                int(bool(data.get('is_default', current['is_default']))), profile_id, user_id,
+                int(bool(data.get('is_default', current['is_default']))),
+                str(data.get('vision_model', current['vision_model']) or '').strip(),
+                profile_id, user_id,
             ))
             self.conn.commit()
             return self.get_ai_provider_profile(profile_id, user_id)
@@ -5431,6 +5613,388 @@ class DBManager:
             self.conn.commit()
             return cursor.rowcount > 0
 
+    # ---- FAQ 直答条目（ai_faq_entries，任务书 7）----------------------------------
+    AI_FAQ_STATUSES = ('draft', 'published', 'rejected')
+    _AI_FAQ_COLUMNS = (
+        'id, cookie_id, item_id, question, phrasings_json, intent, answers_json, status, source, '
+        'evidence_json, hit_count, created_at, updated_at, published_at'
+    )
+
+    @staticmethod
+    def _load_json_field(raw: Any, default: Any) -> Any:
+        try:
+            value = json.loads(raw) if raw else default
+        except (TypeError, ValueError):
+            return default
+        return value if isinstance(value, type(default)) else default
+
+    @staticmethod
+    def _normalize_faq_phrasings(phrasings: Any) -> List[str]:
+        if not isinstance(phrasings, (list, tuple)):
+            return []
+        seen = set()
+        result = []
+        for value in phrasings:
+            text = str(value or '').strip()
+            if text and text not in seen:
+                seen.add(text)
+                result.append(text[:200])
+        return result[:20]
+
+    @staticmethod
+    def _normalize_faq_answers(answers: Any) -> Dict[str, str]:
+        if not isinstance(answers, dict):
+            return {}
+        result = {}
+        for stage, text in answers.items():
+            stage_key = str(stage or '').strip()
+            answer = str(text or '').strip()
+            if stage_key and answer:
+                result[stage_key] = answer[:1000]
+        return result
+
+    def _serialize_ai_faq_row(self, row: tuple) -> Dict[str, Any]:
+        return {
+            'id': row[0],
+            'cookie_id': row[1],
+            'item_id': row[2] or '',
+            'question': row[3],
+            'phrasings': self._load_json_field(row[4], []),
+            'intent': row[5] or 'default',
+            'answers': self._load_json_field(row[6], {}),
+            'status': row[7],
+            'source': row[8] or 'mined',
+            'evidence': self._load_json_field(row[9], {}),
+            'hit_count': int(row[10] or 0),
+            'created_at': row[11],
+            'updated_at': row[12],
+            'published_at': row[13],
+        }
+
+    def list_ai_faq_entries(self, cookie_id: str, status: str = '') -> List[Dict[str, Any]]:
+        """按账号列出 FAQ 条目；status 为空返回全部，否则只返回该状态。"""
+        status_value = str(status or '').strip().lower()
+        params: List[Any] = [cookie_id]
+        status_clause = ''
+        if status_value:
+            if status_value not in self.AI_FAQ_STATUSES:
+                return []
+            status_clause = ' AND status = ?'
+            params.append(status_value)
+        with self.lock:
+            cursor = self.conn.cursor()
+            cursor.execute(
+                f'SELECT {self._AI_FAQ_COLUMNS} FROM ai_faq_entries '
+                f'WHERE cookie_id = ?{status_clause} ORDER BY hit_count DESC, id ASC',
+                tuple(params),
+            )
+            return [self._serialize_ai_faq_row(row) for row in cursor.fetchall()]
+
+    def get_published_ai_faq_entries(self, cookie_id: str) -> List[Dict[str, Any]]:
+        """运行时匹配只读已发布条目；没有则返回空列表（分发链路据此保持既有行为）。"""
+        return self.list_ai_faq_entries(cookie_id, 'published')
+
+    def import_ai_faq_entries(self, cookie_id: str, entries: List[Dict[str, Any]]) -> Dict[str, int]:
+        """幂等导入候选：只导 cookie_id 匹配的条目、一律 draft；UNIQUE(cookie_id, item_id, question) 冲突跳过。"""
+        counts = {'imported': 0, 'skipped': 0, 'invalid': 0, 'other_account': 0}
+        with self.lock:
+            cursor = self.conn.cursor()
+            try:
+                for entry in entries or []:
+                    if not isinstance(entry, dict):
+                        counts['invalid'] += 1
+                        continue
+                    if str(entry.get('cookie_id') or '').strip() != str(cookie_id):
+                        counts['other_account'] += 1
+                        continue
+                    question = str(entry.get('question') or '').strip()
+                    if not question:
+                        counts['invalid'] += 1
+                        continue
+                    item_id = str(entry.get('item_id') or '').strip()
+                    intent = str(entry.get('intent') or 'default').strip().lower() or 'default'
+                    source = str(entry.get('source') or 'mined').strip() or 'mined'
+                    evidence = entry.get('evidence') if isinstance(entry.get('evidence'), dict) else {}
+                    cursor.execute('''
+                    INSERT OR IGNORE INTO ai_faq_entries
+                    (cookie_id, item_id, question, phrasings_json, intent, answers_json, status, source, evidence_json, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, 'draft', ?, ?, CURRENT_TIMESTAMP)
+                    ''', (
+                        cookie_id, item_id, question[:200],
+                        json.dumps(self._normalize_faq_phrasings(entry.get('phrasings')), ensure_ascii=False),
+                        intent[:32],
+                        json.dumps(self._normalize_faq_answers(entry.get('answers')), ensure_ascii=False),
+                        source[:32],
+                        json.dumps(evidence, ensure_ascii=False),
+                    ))
+                    if cursor.rowcount > 0:
+                        counts['imported'] += 1
+                    else:
+                        counts['skipped'] += 1
+                self.conn.commit()
+            except Exception:
+                self.conn.rollback()
+                raise
+        return counts
+
+    def update_ai_faq_entry(self, cookie_id: str, entry_id: int, question: Optional[str] = None,
+                            phrasings: Optional[List[str]] = None, answers: Optional[Dict[str, str]] = None,
+                            intent: Optional[str] = None) -> bool:
+        """编辑问法 / phrasings / 各阶段答案 / intent；只改传入的字段，不改状态。"""
+        assignments = []
+        params: List[Any] = []
+        if question is not None:
+            text = str(question).strip()
+            if not text:
+                raise ValueError('question 不能为空')
+            assignments.append('question = ?')
+            params.append(text[:200])
+        if phrasings is not None:
+            assignments.append('phrasings_json = ?')
+            params.append(json.dumps(self._normalize_faq_phrasings(phrasings), ensure_ascii=False))
+        if answers is not None:
+            assignments.append('answers_json = ?')
+            params.append(json.dumps(self._normalize_faq_answers(answers), ensure_ascii=False))
+        if intent is not None:
+            assignments.append('intent = ?')
+            params.append((str(intent).strip().lower() or 'default')[:32])
+        if not assignments:
+            return False
+        assignments.append('updated_at = CURRENT_TIMESTAMP')
+        params.extend([cookie_id, int(entry_id)])
+        with self.lock:
+            cursor = self.conn.cursor()
+            try:
+                cursor.execute(
+                    f"UPDATE ai_faq_entries SET {', '.join(assignments)} WHERE cookie_id = ? AND id = ?",
+                    tuple(params),
+                )
+                self.conn.commit()
+                return cursor.rowcount > 0
+            except Exception:
+                self.conn.rollback()
+                raise
+
+    def set_ai_faq_entry_status(self, cookie_id: str, entry_id: int, status: str) -> bool:
+        """draft / published / rejected 之间切换；发布要求 answers 非空，否则抛 ValueError。"""
+        status_value = str(status or '').strip().lower()
+        if status_value not in self.AI_FAQ_STATUSES:
+            raise ValueError('invalid faq status')
+        with self.lock:
+            cursor = self.conn.cursor()
+            try:
+                if status_value == 'published':
+                    cursor.execute(
+                        'SELECT answers_json FROM ai_faq_entries WHERE cookie_id = ? AND id = ?',
+                        (cookie_id, int(entry_id)),
+                    )
+                    row = cursor.fetchone()
+                    if row is None:
+                        return False
+                    if not self._normalize_faq_answers(self._load_json_field(row[0], {})):
+                        raise ValueError('答案为空的条目不能发布')
+                published_sql = 'CURRENT_TIMESTAMP' if status_value == 'published' else 'published_at'
+                cursor.execute(
+                    f'UPDATE ai_faq_entries SET status = ?, published_at = {published_sql}, '
+                    'updated_at = CURRENT_TIMESTAMP WHERE cookie_id = ? AND id = ?',
+                    (status_value, cookie_id, int(entry_id)),
+                )
+                self.conn.commit()
+                return cursor.rowcount > 0
+            except Exception:
+                self.conn.rollback()
+                raise
+
+    def increment_ai_faq_hit(self, cookie_id: str, entry_id: int) -> bool:
+        with self.lock:
+            cursor = self.conn.cursor()
+            try:
+                cursor.execute(
+                    'UPDATE ai_faq_entries SET hit_count = hit_count + 1 WHERE cookie_id = ? AND id = ?',
+                    (cookie_id, int(entry_id)),
+                )
+                self.conn.commit()
+                return cursor.rowcount > 0
+            except Exception as exc:
+                self.conn.rollback()
+                logger.error(f"更新FAQ命中计数失败: {type(exc).__name__}")
+                return False
+
+    # ---- FAQ 跨账号搬运与批量（任务书 9）------------------------------------------
+    @staticmethod
+    def _normalize_faq_entry_ids(entry_ids: Any) -> List[int]:
+        result: List[int] = []
+        seen = set()
+        for value in entry_ids or []:
+            try:
+                entry_id = int(value)
+            except (TypeError, ValueError):
+                continue
+            if entry_id > 0 and entry_id not in seen:
+                seen.add(entry_id)
+                result.append(entry_id)
+        return result
+
+    def copy_ai_faq_entries(self, source_cookie_id: str, entry_ids: List[int], target_cookie_ids: List[str],
+                            publish: bool = False) -> Dict[str, Any]:
+        """把源账号的若干条目复制到目标账号（同一事务；复制与「从其他账号导入」共用）。
+
+        目标按 UNIQUE(cookie_id, item_id, question) 冲突即跳过、不覆盖（不改人家审过的答案）；
+        复制出的条目 status=draft、hit_count=0、source='copied'、evidence 原样带上；
+        publish=True 时目标条目直接 published，但任一源条目 answers 为空 → ValueError 整单回滚、一条不写。
+        账号归属由路由层逐个校验，这里只做数据动作。
+        """
+        source = str(source_cookie_id or '').strip()
+        ids = self._normalize_faq_entry_ids(entry_ids)
+        targets: List[str] = []
+        for value in target_cookie_ids or []:
+            target = str(value or '').strip()
+            if target and target != source and target not in targets:
+                targets.append(target)
+        result: Dict[str, Any] = {
+            'copied': 0, 'skipped': 0, 'published': 0, 'source_missing': 0, 'targets': {},
+        }
+        if not source or not ids or not targets:
+            return result
+        placeholders = ','.join('?' for _ in ids)
+        with self.lock:
+            cursor = self.conn.cursor()
+            try:
+                cursor.execute(
+                    f'SELECT {self._AI_FAQ_COLUMNS} FROM ai_faq_entries '
+                    f'WHERE cookie_id = ? AND id IN ({placeholders}) ORDER BY id ASC',
+                    (source, *ids),
+                )
+                rows = [self._serialize_ai_faq_row(row) for row in cursor.fetchall()]
+                result['source_missing'] = len(ids) - len(rows)
+                if publish:
+                    empty = [row['id'] for row in rows if not self._normalize_faq_answers(row['answers'])]
+                    if empty:
+                        raise ValueError(f'有 {len(empty)} 条答案为空，不能直接发布：先补答案或取消勾选「直接发布」')
+                status = 'published' if publish else 'draft'
+                published_sql = 'CURRENT_TIMESTAMP' if publish else 'NULL'
+                for target in targets:
+                    copied = 0
+                    skipped = 0
+                    for row in rows:
+                        cursor.execute(f'''
+                        INSERT OR IGNORE INTO ai_faq_entries
+                        (cookie_id, item_id, question, phrasings_json, intent, answers_json, status, source,
+                         evidence_json, hit_count, updated_at, published_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, 'copied', ?, 0, CURRENT_TIMESTAMP, {published_sql})
+                        ''', (
+                            target, row['item_id'] or '', row['question'],
+                            json.dumps(self._normalize_faq_phrasings(row['phrasings']), ensure_ascii=False),
+                            (str(row['intent'] or 'default').strip().lower() or 'default')[:32],
+                            json.dumps(self._normalize_faq_answers(row['answers']), ensure_ascii=False),
+                            status,
+                            json.dumps(row['evidence'] if isinstance(row['evidence'], dict) else {}, ensure_ascii=False),
+                        ))
+                        if cursor.rowcount > 0:
+                            copied += 1
+                        else:
+                            skipped += 1
+                    result['targets'][target] = {'copied': copied, 'skipped': skipped}
+                    result['copied'] += copied
+                    result['skipped'] += skipped
+                if publish:
+                    result['published'] = result['copied']
+                self.conn.commit()
+            except Exception:
+                self.conn.rollback()
+                raise
+        return result
+
+    def batch_set_ai_faq_status(self, cookie_id: str, entry_ids: List[int], status: str) -> Dict[str, int]:
+        """批量 draft / published / rejected；批量发布遇答案为空的条目跳过并计数（给人清理无答案候选用）。"""
+        status_value = str(status or '').strip().lower()
+        if status_value not in self.AI_FAQ_STATUSES:
+            raise ValueError('invalid faq status')
+        ids = self._normalize_faq_entry_ids(entry_ids)
+        counts = {'updated': 0, 'skipped_empty_answers': 0, 'not_found': 0}
+        if not ids:
+            return counts
+        placeholders = ','.join('?' for _ in ids)
+        with self.lock:
+            cursor = self.conn.cursor()
+            try:
+                cursor.execute(
+                    f'SELECT id, answers_json FROM ai_faq_entries WHERE cookie_id = ? AND id IN ({placeholders})',
+                    (cookie_id, *ids),
+                )
+                rows = cursor.fetchall()
+                counts['not_found'] = len(ids) - len(rows)
+                to_update = []
+                for row in rows:
+                    if status_value == 'published' and not self._normalize_faq_answers(self._load_json_field(row[1], {})):
+                        counts['skipped_empty_answers'] += 1
+                        continue
+                    to_update.append(int(row[0]))
+                if to_update:
+                    published_sql = 'CURRENT_TIMESTAMP' if status_value == 'published' else 'published_at'
+                    update_placeholders = ','.join('?' for _ in to_update)
+                    cursor.execute(
+                        f'UPDATE ai_faq_entries SET status = ?, published_at = {published_sql}, '
+                        f'updated_at = CURRENT_TIMESTAMP WHERE cookie_id = ? AND id IN ({update_placeholders})',
+                        (status_value, cookie_id, *to_update),
+                    )
+                    counts['updated'] = cursor.rowcount
+                self.conn.commit()
+            except Exception:
+                self.conn.rollback()
+                raise
+        return counts
+
+    def batch_update_ai_faq_entries(self, cookie_id: str, entry_ids: List[int],
+                                    answers_star: Optional[str] = None,
+                                    intent: Optional[str] = None) -> Dict[str, int]:
+        """批量补「通用答案 *」/ 改 intent；只写传入的字段，不改状态。"""
+        ids = self._normalize_faq_entry_ids(entry_ids)
+        star_text = None
+        if answers_star is not None:
+            star_text = str(answers_star).strip()[:1000]
+            if not star_text:
+                raise ValueError('通用答案不能为空')
+        intent_value = None
+        if intent is not None:
+            intent_value = (str(intent).strip().lower() or 'default')[:32]
+        counts = {'updated': 0, 'not_found': 0}
+        if not ids or (star_text is None and intent_value is None):
+            return counts
+        placeholders = ','.join('?' for _ in ids)
+        with self.lock:
+            cursor = self.conn.cursor()
+            try:
+                cursor.execute(
+                    f'SELECT id, answers_json FROM ai_faq_entries WHERE cookie_id = ? AND id IN ({placeholders})',
+                    (cookie_id, *ids),
+                )
+                rows = cursor.fetchall()
+                counts['not_found'] = len(ids) - len(rows)
+                for row in rows:
+                    assignments = []
+                    params: List[Any] = []
+                    if star_text is not None:
+                        answers = self._normalize_faq_answers(self._load_json_field(row[1], {}))
+                        answers['*'] = star_text
+                        assignments.append('answers_json = ?')
+                        params.append(json.dumps(answers, ensure_ascii=False))
+                    if intent_value is not None:
+                        assignments.append('intent = ?')
+                        params.append(intent_value)
+                    assignments.append('updated_at = CURRENT_TIMESTAMP')
+                    params.extend([cookie_id, int(row[0])])
+                    cursor.execute(
+                        f"UPDATE ai_faq_entries SET {', '.join(assignments)} WHERE cookie_id = ? AND id = ?",
+                        tuple(params),
+                    )
+                    counts['updated'] += cursor.rowcount
+                self.conn.commit()
+            except Exception:
+                self.conn.rollback()
+                raise
+        return counts
+
     @staticmethod
     def _knowledge_has_pending(value: Any) -> bool:
         if isinstance(value, dict):
@@ -5496,6 +6060,30 @@ class DBManager:
             self.conn.commit()
         return self.get_ai_item_knowledge_profile(cookie_id, item_id)
 
+    def _publish_knowledge_profile_locked(self, cursor, cookie_id: str, item_id: str,
+                                          profile_json: str, source_detail_hash: str) -> int:
+        """在调用方事务内把给定档案内容发布为该商品的下一版，返回新版本号。
+
+        调用方负责 pending 门禁、commit 与回滚；本方法只做版本递增三件套。
+        """
+        cursor.execute('''
+        SELECT published_version FROM ai_item_knowledge_profiles
+        WHERE cookie_id = ? AND item_id = ?
+        ''', (cookie_id, item_id))
+        row = cursor.fetchone()
+        version = int((row[0] if row else 0) or 0) + 1
+        cursor.execute('''
+        INSERT INTO ai_item_knowledge_versions
+        (cookie_id, item_id, version, profile_json, source_detail_hash)
+        VALUES (?, ?, ?, ?, ?)
+        ''', (cookie_id, item_id, version, profile_json, source_detail_hash))
+        cursor.execute('''
+        UPDATE ai_item_knowledge_profiles
+        SET published_json = ?, published_version = ?, published_at = CURRENT_TIMESTAMP
+        WHERE cookie_id = ? AND item_id = ?
+        ''', (profile_json, version, cookie_id, item_id))
+        return version
+
     def _read_ai_item_knowledge_source(self, cursor, cookie_id: str, item_id: str) -> Tuple[Dict[str, Any], str]:
         """读取源商品可搬运的档案：草稿优先，没有草稿才取已发布版本。"""
         cursor.execute('''
@@ -5524,10 +6112,12 @@ class DBManager:
         return source_kind
 
     def copy_ai_item_knowledge_draft_to_targets(self, source_cookie_id: str, source_item_id: str,
-                                                targets: Sequence[Tuple[str, str]]) -> Dict[str, Any]:
-        """把源商品档案覆盖到任意账号下的目标商品草稿，不自动发布。
+                                                targets: Sequence[Tuple[str, str]],
+                                                publish: bool = False) -> Dict[str, Any]:
+        """把源商品档案覆盖到任意账号下的目标商品草稿；publish=True 时在同一事务内逐目标发布。
 
         目标以 (cookie_id, item_id) 二元组寻址，因此支持跨账号；账号归属由路由层校验。
+        publish=True 而源档案含待确认AI内容时整单失败关闭，不写任何目标。
         """
         normalized_targets: List[Tuple[str, str]] = []
         for pair in targets or []:
@@ -5544,9 +6134,11 @@ class DBManager:
             source_profile, source_kind = self._read_ai_item_knowledge_source(
                 cursor, source_cookie_id, source_item_id
             )
+            if publish and self._knowledge_has_pending(source_profile):
+                raise ValueError('档案里还有待确认的AI内容，请先在档案页确认或删除后再分发并发布')
             profile_json = json.dumps(source_profile, ensure_ascii=False)
 
-            copied: List[Dict[str, str]] = []
+            copied: List[Dict[str, Any]] = []
             missing: List[Dict[str, str]] = []
             try:
                 for target_cookie, target_item in normalized_targets:
@@ -5566,7 +6158,12 @@ class DBManager:
                         source_detail_hash = '',
                         draft_updated_at = CURRENT_TIMESTAMP
                     ''', (target_cookie, target_item, profile_json))
-                    copied.append({'cookie_id': target_cookie, 'item_id': target_item})
+                    entry: Dict[str, Any] = {'cookie_id': target_cookie, 'item_id': target_item}
+                    if publish:
+                        entry['published_version'] = self._publish_knowledge_profile_locked(
+                            cursor, target_cookie, target_item, profile_json, ''
+                        )
+                    copied.append(entry)
                 self.conn.commit()
             except Exception:
                 self.conn.rollback()
@@ -5579,6 +6176,7 @@ class DBManager:
                 'missing_item_ids': [target['item_id'] for target in missing],
                 'source_kind': source_kind,
                 'copied_count': len(copied),
+                'published_count': len(copied) if publish else 0,
                 'skipped_count': 0,
                 'missing_count': len(missing),
                 'skipped_reasons': {
@@ -5596,20 +6194,25 @@ class DBManager:
         )
 
     def import_ai_item_knowledge_draft(self, target_cookie_id: str, target_item_id: str,
-                                       source_cookie_id: str, source_item_id: str) -> Dict[str, Any]:
-        """把源商品（可跨账号）的档案拉进目标商品草稿，不自动发布。"""
+                                       source_cookie_id: str, source_item_id: str,
+                                       publish: bool = False) -> Dict[str, Any]:
+        """把源商品（可跨账号）的档案拉进目标商品草稿；publish=True 时随即发布为新版本。"""
         result = self.copy_ai_item_knowledge_draft_to_targets(
-            source_cookie_id, source_item_id, [(target_cookie_id, target_item_id)]
+            source_cookie_id, source_item_id, [(target_cookie_id, target_item_id)],
+            publish=publish,
         )
         if result['copied_count'] != 1:
             raise ValueError('目标商品不存在或不属于该账号')
-        return {'source_kind': result['source_kind']}
+        imported: Dict[str, Any] = {'source_kind': result['source_kind']}
+        if publish:
+            imported['published_version'] = result['copied_targets'][0]['published_version']
+        return imported
 
     def publish_ai_item_knowledge(self, cookie_id: str, item_id: str) -> Dict[str, Any]:
         with self.lock:
             cursor = self.conn.cursor()
             cursor.execute('''
-            SELECT draft_json, source_detail_hash, published_version
+            SELECT draft_json, source_detail_hash
             FROM ai_item_knowledge_profiles WHERE cookie_id = ? AND item_id = ?
             ''', (cookie_id, item_id))
             row = cursor.fetchone()
@@ -5620,18 +6223,10 @@ class DBManager:
                 raise ValueError('商品知识草稿为空')
             if self._knowledge_has_pending(draft):
                 raise ValueError('仍有待确认的AI内容，请确认或删除后再发布')
-            version = int(row[2] or 0) + 1
             profile_json = json.dumps(draft, ensure_ascii=False)
-            cursor.execute('''
-            INSERT INTO ai_item_knowledge_versions
-            (cookie_id, item_id, version, profile_json, source_detail_hash)
-            VALUES (?, ?, ?, ?, ?)
-            ''', (cookie_id, item_id, version, profile_json, row[1] or ''))
-            cursor.execute('''
-            UPDATE ai_item_knowledge_profiles
-            SET published_json = ?, published_version = ?, published_at = CURRENT_TIMESTAMP
-            WHERE cookie_id = ? AND item_id = ?
-            ''', (profile_json, version, cookie_id, item_id))
+            version = self._publish_knowledge_profile_locked(
+                cursor, cookie_id, item_id, profile_json, row[1] or ''
+            )
             self.conn.commit()
         profile = self.get_ai_item_knowledge_profile(cookie_id, item_id)
         profile['version'] = version
@@ -6028,6 +6623,7 @@ class DBManager:
         channel_id: int,
         enabled: bool,
         user_id: int,
+        ai_handoff_enabled: Optional[bool] = None,
     ) -> bool:
         """在同一租户内关联账号与通知渠道。"""
         if user_id is None:
@@ -6044,9 +6640,13 @@ class DBManager:
                 if not ownership:
                     return False
                 cursor.execute('''
-                INSERT OR REPLACE INTO message_notifications (cookie_id, channel_id, enabled)
+                INSERT INTO message_notifications (cookie_id, channel_id, enabled)
                 VALUES (?, ?, ?)
+                ON CONFLICT(cookie_id, channel_id) DO UPDATE SET enabled=excluded.enabled
                 ''', (cookie_id, channel_id, enabled))
+                if ai_handoff_enabled is not None:
+                    cursor.execute('UPDATE message_notifications SET ai_handoff_enabled=? WHERE cookie_id=? AND channel_id=?',
+                                   (int(ai_handoff_enabled), cookie_id, channel_id))
                 self.conn.commit()
                 logger.debug(f"设置消息通知: {cookie_id} -> {channel_id}")
                 return True
@@ -13191,6 +13791,24 @@ class DBManager:
                     'amount': round(r[2] or 0, 2),
                 } for r in cursor.fetchall()]
 
+                cursor.execute(f"""
+                    SELECT
+                        date(o.ordered_at_utc, 'unixepoch', '+8 hours') AS order_date,
+                        strftime('%w', o.ordered_at_utc, 'unixepoch', '+8 hours') AS weekday,
+                        COUNT(DISTINCT o.order_id) AS order_count,
+                        SUM(o.paid_amount_fen) / 100.0 AS amount
+                    FROM {from_clause}
+                    {bucket_where}
+                    GROUP BY order_date, weekday
+                    ORDER BY order_date ASC
+                """, params)
+                daily = [{
+                    'date': r[0],
+                    'weekday': r[1],
+                    'order_count': r[2],
+                    'amount': round(r[3] or 0, 2),
+                } for r in cursor.fetchall()]
+
                 sufficient_data = (
                     total_orders >= 20
                     and coverage['coverage_rate'] >= 0.8
@@ -13227,6 +13845,7 @@ class DBManager:
                     'time_semantics': 'platform_order_recorded_at',
                     'hourly': hourly,
                     'weekday': weekday,
+                    'daily': daily,
                     'sufficient_data': sufficient_data,
                     'data_requirement': {
                         'minimum_orders': 20,

@@ -73,6 +73,7 @@ export type QRLoginStatus =
   | 'verification_required'
   | 'processing'
   | 'already_processed'
+  | 'interrupted'
   | 'not_found'
   | 'error';
 
@@ -125,6 +126,7 @@ export type BrowserExtensionPairingStatus =
   | 'waiting'
   | 'received'
   | 'validating'
+  | 'verification_required'
   | 'success'
   | 'failed'
   | 'expired';

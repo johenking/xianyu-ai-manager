@@ -9,8 +9,8 @@ import {
   TrendingDown,
   TrendingUp,
 } from 'lucide-react';
-import type { DashboardSummary, Order } from '../types';
-import { getDashboardSummary, getValidOrders } from '../services/api';
+import type { DashboardInventory, DashboardLayout, DashboardSummary, Order } from '../types';
+import * as dashboardApi from '../services/api';
 import {
   PANEL_CLASS,
   StatusBadge,
@@ -21,10 +21,13 @@ import {
   formatMoney,
   selectTrendPoints,
 } from './ui/dashboardParts';
+import DashboardLayoutEditor, { DEFAULT_DASHBOARD_LAYOUT } from './DashboardLayoutEditor';
 
 const DashboardCharts = lazy(() => import('./DashboardCharts'));
 const BusinessInsights = lazy(() => import('./BusinessInsights'));
 const SiteOverview = lazy(() => import('./SiteOverview'));
+
+const { getDashboardInventory, getDashboardLayout, getDashboardSummary, getValidOrders, saveDashboardLayout } = dashboardApi;
 // hero 内嵌趋势图与其余图表同 chunk，保持 recharts 只进懒加载分包
 const HeroTrend = lazy(() => import('./DashboardCharts').then((module) => ({ default: module.HeroTrend })));
 
@@ -138,9 +141,57 @@ const Dashboard: React.FC<{ isAdmin?: boolean }> = ({ isAdmin = false }) => {
   const [searchTerm, setSearchTerm] = useState('');
   // 摘要数据实际变化时递增，驱动经营分析静默跟刷（数据不变时不打扰）
   const [summaryVersion, setSummaryVersion] = useState(0);
+  const [layout, setLayout] = useState<DashboardLayout>(() => DEFAULT_DASHBOARD_LAYOUT(isAdmin));
+  const [layoutEditing, setLayoutEditing] = useState(false);
+  const [layoutSaving, setLayoutSaving] = useState(false);
+  const [layoutStatus, setLayoutStatus] = useState('');
+  const [inventory, setInventory] = useState<DashboardInventory | null>(null);
   const summaryRequestGeneration = useRef(0);
   const summaryAbortController = useRef<AbortController | null>(null);
   const summaryFingerprint = useRef('');
+
+  useEffect(() => {
+    setLayout(DEFAULT_DASHBOARD_LAYOUT(isAdmin));
+    if (typeof getDashboardLayout !== 'function') return undefined;
+    const controller = new AbortController();
+    void Promise.resolve(getDashboardLayout(controller.signal)).then((value) => { if (value) setLayout(value); }).catch(() => undefined);
+    return () => controller.abort();
+  }, [isAdmin]);
+
+  useEffect(() => {
+    if (!isAdmin || typeof getDashboardInventory !== 'function') return undefined;
+    const controller = new AbortController();
+    void Promise.resolve(getDashboardInventory(controller.signal)).then(setInventory).catch(() => setInventory({
+      available: null, checked_at: null, state: 'error', source: 'invite_fulfillment',
+    }));
+    return () => controller.abort();
+  }, [isAdmin]);
+
+  const activeLayout = layout || DEFAULT_DASHBOARD_LAYOUT(isAdmin);
+  const visibleCards = useMemo(() => new Set(
+    activeLayout.cards.filter((card) => card.visible).map((card) => card.id),
+  ), [activeLayout.cards]);
+  const cardOrder = useMemo(() => new Map(activeLayout.cards.map((card, index) => [card.id, index])), [activeLayout.cards]);
+  const orderFor = (...ids: Array<DashboardLayout['cards'][number]['id']>) => Math.min(...ids.map((id) => cardOrder.get(id) ?? 999));
+  const resetLayout = () => {
+    setLayout(DEFAULT_DASHBOARD_LAYOUT(isAdmin));
+    setLayoutStatus('已恢复默认，点击保存后同步');
+  };
+  const persistLayout = async () => {
+    setLayoutSaving(true);
+    setLayoutStatus('保存中…');
+    try {
+      const saved = typeof saveDashboardLayout === 'function'
+        ? await saveDashboardLayout(activeLayout)
+        : activeLayout;
+      setLayout(saved);
+      setLayoutStatus('已保存');
+    } catch {
+      setLayoutStatus('保存失败，请重试');
+    } finally {
+      setLayoutSaving(false);
+    }
+  };
 
   const loadSummary = useCallback(async (
     range: TimeRange,
@@ -358,14 +409,14 @@ const Dashboard: React.FC<{ isAdmin?: boolean }> = ({ isAdmin = false }) => {
   const previousLabel = comparisonLabel(timeRange);
   const trendLabel = heroGranularity === 'hour'
     ? (timeRange === 'today' ? '今日每小时' : timeRange === 'yesterday' ? '昨日每小时' : '所选日期每小时')
-    : '所选周期每日';
+    : timeRange === '7days' ? '近 7 天每日' : '所选周期每日';
   const trendCutoff = summary.range.end_date === shanghaiClock.date
     ? ` · 截至 ${String(shanghaiClock.hour).padStart(2, '0')}:00`
     : '';
 
   return (
-    <div className="space-y-5 animate-fade-in">
-      <section className="overflow-hidden rounded-[16px] bg-[#111827] p-5 text-white shadow-[0_10px_24px_rgba(15,23,42,0.16)] ring-1 ring-white/5 sm:p-6 lg:p-7">
+    <div className="flex flex-col space-y-5 animate-fade-in">
+      {visibleCards.has('overview') && <section style={{ order: orderFor('overview') }} className="overflow-hidden rounded-[16px] bg-[#111827] p-5 text-white shadow-[0_10px_24px_rgba(15,23,42,0.16)] ring-1 ring-white/5 sm:p-6 lg:p-7">
         <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
           <div className="flex min-w-0 items-center justify-between gap-3">
             <div className="flex min-w-0 items-center gap-2.5">
@@ -392,6 +443,9 @@ const Dashboard: React.FC<{ isAdmin?: boolean }> = ({ isAdmin = false }) => {
                 aria-label="立即刷新仪表盘"
               >
                 <RefreshCw className={`h-4 w-4 ${refreshBusy ? 'animate-spin motion-reduce:animate-none' : ''}`} />
+              </button>
+              <button type="button" onClick={() => setLayoutEditing((value) => !value)} className="inline-flex min-h-11 items-center rounded-lg border border-white/15 px-3 text-xs font-bold text-slate-300 hover:bg-white/10 hover:text-white" aria-expanded={layoutEditing}>
+                {layoutEditing ? '完成编辑' : '编辑看板'}
               </button>
             </div>
           </div>
@@ -469,16 +523,24 @@ const Dashboard: React.FC<{ isAdmin?: boolean }> = ({ isAdmin = false }) => {
                   className="mt-1.5 tabular-nums text-xl font-extrabold"
                 />
               </div>
-              <div className="min-w-0 sm:pl-4">
-                <p className="text-[11px] text-slate-400">库存卡密</p>
-                <NumberFlow
-                  {...NUMBER_FLOW_MOTION}
-                  value={summary.stats.total_cards}
-                  format={COUNT_FORMAT}
-                  aria-label={`库存卡密 ${formatCount(summary.stats.total_cards)}`}
-                  className="mt-1.5 tabular-nums text-xl font-extrabold"
-                />
-              </div>
+              {visibleCards.has('action_queue') && <div className="min-w-0 sm:pl-4">
+                <p className="text-[11px] text-slate-400">{isAdmin ? '兑换中心可用卡密' : '待处理订单'}</p>
+                {isAdmin && inventory?.available == null ? (
+                  <span className="mt-1.5 block text-xl font-extrabold tabular-nums" aria-label="兑换中心可用卡密 --">--</span>
+                ) : (
+                  <NumberFlow
+                    {...NUMBER_FLOW_MOTION}
+                    value={isAdmin ? (inventory?.available ?? 0) : (summary.current.status_stats || []).filter((entry) => entry.status === 'pending_ship').reduce((total, entry) => total + entry.count, 0)}
+                    format={COUNT_FORMAT}
+                    aria-label={isAdmin ? `兑换中心可用卡密 ${inventory?.available ?? '--'}` : '待处理订单'}
+                    className="mt-1.5 tabular-nums text-xl font-extrabold"
+                  />
+                )}
+                {isAdmin && inventory?.state === 'stale' && <span className="mt-1 block text-[10px] text-yellow-300">连接延迟 · {inventory.checked_at || '暂无时间'}</span>}
+                {isAdmin && inventory?.state === 'error' && <span className="mt-1 block text-[10px] text-red-300">连接异常 · --</span>}
+                {isAdmin && inventory?.state === 'ready' && <span className="mt-1 block text-[10px] text-emerald-300">已连接 · 同步于 {inventory.checked_at || '刚刚'}</span>}
+                {isAdmin && inventory?.state === 'not_configured' && <span className="mt-1 block text-[10px] text-slate-400">兑换中心未连接</span>}
+              </div>}
             </div>
           </div>
 
@@ -492,17 +554,24 @@ const Dashboard: React.FC<{ isAdmin?: boolean }> = ({ isAdmin = false }) => {
                 <span className="inline-flex items-center gap-1"><span className="h-1.5 w-1.5 rounded-sm bg-sky-300" />订单</span>
               </div>
             </div>
-            <Suspense fallback={<div className="h-[158px] animate-pulse rounded-xl bg-white/[0.04] motion-reduce:animate-none sm:h-[174px]" />}>
-              <HeroTrend
-                points={heroPoints}
-                highlightPoints={highlightPoints}
-                granularity={heroGranularity}
-                timeCoverage={summary.current.time_coverage}
-              />
-            </Suspense>
+            {visibleCards.has('daily_trend') && <Suspense fallback={<div className="h-[158px] animate-pulse rounded-xl bg-white/[0.04] motion-reduce:animate-none sm:h-[174px]" />}>
+              <HeroTrend points={heroPoints} highlightPoints={highlightPoints} granularity={heroGranularity} timeCoverage={summary.current.time_coverage} />
+            </Suspense>}
           </div>
         </div>
-      </section>
+      </section>}
+
+      {layoutEditing && <Suspense fallback={null}>
+        <DashboardLayoutEditor
+          layout={activeLayout}
+          isAdmin={isAdmin}
+          saving={layoutSaving}
+          status={layoutStatus}
+          onChange={(next) => { setLayout(next); setLayoutStatus('未保存'); }}
+          onSave={() => void persistLayout()}
+          onReset={resetLayout}
+        />
+      </Suspense>}
 
       {isEmpty && (
         <div className={`${PANEL_CLASS} px-5 py-6 text-center`}>
@@ -511,31 +580,32 @@ const Dashboard: React.FC<{ isAdmin?: boolean }> = ({ isAdmin = false }) => {
         </div>
       )}
 
-      <Suspense fallback={<div className={`${PANEL_CLASS} flex h-24 items-center justify-center text-sm text-gray-400`}>全站经营加载中...</div>}>
+      {visibleCards.has('site_overview') && isAdmin && <div style={{ order: orderFor('site_overview') }}><Suspense fallback={<div className={`${PANEL_CLASS} flex h-24 items-center justify-center text-sm text-gray-400`}>全站经营加载中...</div>}>
         <SiteOverview
           isAdmin={isAdmin}
           startDate={summary.range.start_date}
           endDate={summary.range.end_date}
         />
-      </Suspense>
+      </Suspense></div>}
 
-      <Suspense fallback={<div className={`${PANEL_CLASS} flex h-[420px] items-center justify-center text-sm text-gray-400`}>图表加载中...</div>}>
+      {(visibleCards.has('product_performance') || visibleCards.has('account_contribution') || visibleCards.has('buyer_behavior')) && <div style={{ order: orderFor('product_performance', 'account_contribution', 'buyer_behavior') }}><Suspense fallback={<div className={`${PANEL_CLASS} flex h-[420px] items-center justify-center text-sm text-gray-400`}>图表加载中...</div>}>
         <DashboardCharts
           analytics={summary.current}
           previous={summary.previous}
           itemNames={summary.item_names}
           orders={validOrders}
           ordersLoading={ordersLoading}
+          visibleCards={visibleCards}
         />
-      </Suspense>
+      </Suspense></div>}
 
-      {!isEmpty && (
-        <Suspense fallback={<div className={`${PANEL_CLASS} flex h-[520px] items-center justify-center text-sm text-gray-400`}>经营分析加载中...</div>}>
-          <BusinessInsights range={insightRange} refreshSignal={summaryVersion} />
-        </Suspense>
+      {!isEmpty && (visibleCards.has('timing') || visibleCards.has('buyer_behavior') || visibleCards.has('item_traffic')) && (
+        <div style={{ order: orderFor('timing', 'buyer_behavior', 'item_traffic') }}><Suspense fallback={<div className={`${PANEL_CLASS} flex h-[520px] items-center justify-center text-sm text-gray-400`}>经营分析加载中...</div>}>
+          <BusinessInsights range={insightRange} refreshSignal={summaryVersion} visibleCards={visibleCards} />
+        </Suspense></div>
       )}
 
-      <section className={`${PANEL_CLASS} overflow-hidden`}>
+      {visibleCards.has('orders') && <section style={{ order: orderFor('orders') }} className={`${PANEL_CLASS} overflow-hidden`}>
         <div className="flex flex-col gap-3 border-b border-gray-100 bg-gray-50/70 p-5 sm:flex-row sm:items-center sm:justify-between">
           <h3 className="text-[15px] font-bold text-gray-900">参与统计的订单</h3>
           <input aria-label="搜索统计订单" placeholder="搜索订单号、商品或买家" value={searchTerm} onChange={(event) => setSearchTerm(event.target.value)} className="w-full rounded-lg border border-gray-200 bg-white px-3 py-2 text-sm outline-none focus:border-gray-900 sm:w-64" />
@@ -562,7 +632,7 @@ const Dashboard: React.FC<{ isAdmin?: boolean }> = ({ isAdmin = false }) => {
             </table>
           )}
         </div>
-      </section>
+      </section>}
     </div>
   );
 };

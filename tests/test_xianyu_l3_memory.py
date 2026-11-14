@@ -252,8 +252,10 @@ class L3MemoryServiceTests(unittest.TestCase):
 
         result = service.seed_profile_from_cookies("9988", FRESH_COOKIES, settle_seconds=0)
 
-        self.assertTrue(result.succeeded)
-        self.assertTrue(result.has_l3_memory)
+        self.assertEqual(result.status, "success")
+        # 这个上下文不支持按名删 Cookie，就地验证根本跑不起来：档案照写，
+        # 但「快速进入」没被实测过就不许标记有记忆。
+        self.assertFalse(result.has_l3_memory)
         profile = self.root / "user_9988"
         self.assertTrue(profile.is_dir())
         self.assertTrue(any(profile.iterdir()))
@@ -276,7 +278,7 @@ class L3MemoryServiceTests(unittest.TestCase):
                 settle_seconds=0,
             )
 
-        self.assertTrue(result.succeeded)
+        self.assertEqual(result.status, "success")
         self.assertIsNone(chromium.launch_kwargs[0]["channel"])
         self.assertFalse(chromium.launch_kwargs[0]["chromium_sandbox"])
 
@@ -302,7 +304,7 @@ class L3MemoryServiceTests(unittest.TestCase):
             proxy="http://u:p@1.2.3.4:8000",
         )
         result = service.seed_profile_from_cookies("9988", FRESH_COOKIES, settle_seconds=0)
-        self.assertTrue(result.succeeded)
+        self.assertEqual(result.status, "success")
         self.assertEqual(
             chromium.launch_kwargs[0]["proxy"],
             {"server": "http://1.2.3.4:8000", "username": "u", "password": "p"},
@@ -387,21 +389,22 @@ class L3MemoryServiceTests(unittest.TestCase):
         self.assertTrue(context.restored)
         self.assertFalse((self.root / "user_9988" / ".l3_ready").exists())
 
-    def test_seed_verification_inconclusive_stays_optimistic(self):
-        """删了会话但登录框根本没弹出来 → 无法下结论，保持乐观语义并还原。"""
+    def test_seed_verification_inconclusive_is_not_marked_ready(self):
+        """删了会话但登录框根本没弹出来 → 无法下结论，如实回 0 并还原。"""
         page = _FakePage()
         context = _VerifiableContext(page, STALE_COOKIES, login_iframe=None)
         service = self._service(context)
 
         result = service.seed_profile_from_cookies("9988", STALE_COOKIES, settle_seconds=0)
 
-        self.assertTrue(result.succeeded)
+        self.assertEqual(result.status, "success")
+        self.assertFalse(result.has_l3_memory)
         self.assertIsNone(result.quick_entry_verified)
         self.assertTrue(context.restored)
-        self.assertTrue((self.root / "user_9988" / ".l3_ready").exists())
+        self.assertFalse((self.root / "user_9988" / ".l3_ready").exists())
 
-    def test_seed_without_verification_keeps_legacy_behavior(self):
-        """verify_quick_entry=False（CDP 来源）不得动会话 Cookie。"""
+    def test_seed_without_verification_leaves_session_cookies_alone(self):
+        """verify_quick_entry=False（CDP 来源）不得动会话 Cookie，也不得标记记忆。"""
         page = _FakePage()
         context = _VerifiableContext(page, FRESH_COOKIES, login_iframe=None)
         service = self._service(context)
@@ -410,7 +413,8 @@ class L3MemoryServiceTests(unittest.TestCase):
             "9988", FRESH_COOKIES, settle_seconds=0, verify_quick_entry=False
         )
 
-        self.assertTrue(result.succeeded)
+        self.assertEqual(result.status, "success")
+        self.assertFalse(result.has_l3_memory)
         self.assertIsNone(result.quick_entry_verified)
         self.assertEqual(context.cleared_names, [])
 

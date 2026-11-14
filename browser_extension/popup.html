@@ -23,13 +23,13 @@
 
       <label for="pairing">配对信息</label>
       <textarea id="pairing" rows="3" autocomplete="off" spellcheck="false" placeholder="从咸鱼监控台复制后粘贴到这里"></textarea>
-      <p class="hint">自动登录时扩展只作为当前设备桥接。手动导入会按闲鱼/淘宝域名读取 Cookie，不必把官方页保持为当前标签页；关闭弹窗后配对信息即消失。</p>
+      <p class="hint">手动导入会按闲鱼/淘宝域名读取 Cookie。遇到官方滑块时，配对只暂存在当前浏览器会话，验证完成后会自动继续。</p>
 
       <div id="status" class="status" role="status" aria-live="polite">请先在 Chrome 登录闲鱼，再粘贴配对信息导入。</div>
 
       <div class="actions">
         <button id="import" class="primary" type="button">导入到咸鱼监控台</button>
-        <button id="open-goofish" class="secondary" type="button">打开闲鱼官方网站</button>
+        <button id="open-goofish" class="secondary" type="button">打开闲鱼消息页</button>
       </div>
     </main>
     <script type="module" src="popup.js"></script>
