@@ -62,6 +62,7 @@ REASONS = {
     'status_unverified': '订单状态待核实', 'ownership_mismatch': '订单归属待核实',
     'repeated_question': '同类问题多次未解决', 'action_requested': '售后操作需人工',
     'fulfillment_unverified': '发货或兑换进度待核实',
+    'quote_ready': '需求已收齐，待报价', 'intake_guard': 'AI谈单需人工接手',
 }
 STATUS = {'processing': '待付款', 'pending_ship': '已付款，待发货', 'shipped': '已发货',
           'completed': '交易完成', 'refunding': '退款处理中', 'refunded': '已退款',
@@ -176,7 +177,14 @@ class SupportService:
                 'action': state, 'by': user, 'at': now,
                 'from': task['state'], 'resolution': compact(resolution),
             })
-            if state == 'closed' and str(resolution).strip():
+            if state == 'closed' and evidence.get('kind') == 'cad_quote_intake':
+                # 下次谈单只读本次关闭之后的记录；“已接手”不是可复用的 FAQ。
+                evidence['closed_through_conversation_id'] = self.db.conn.execute(
+                    """SELECT COALESCE(MAX(id),0) FROM ai_conversations
+                       WHERE cookie_id=? AND chat_id=? AND user_id=? AND item_id=?""",
+                    (task['cookie_id'],task['chat_id'],task['buyer_id'],task['item_id']),
+                ).fetchone()[0]
+            elif state == 'closed' and str(resolution).strip():
                 # Review-only: a one-off refund result is not a reusable policy answer.
                 question = compact(task['question'])[:200]
                 stage = evidence.get('trade_stage') or 'unknown'
@@ -300,7 +308,11 @@ class SupportService:
             # No raw customer text or configuration in pushes. Details require dashboard login.
             remark = self.query('SELECT remark FROM cookies WHERE id=?', (live.cookie_id,))[0]['remark']
             base = os.getenv('SUPPORT_DASHBOARD_URL', 'https://xianyu.cxywjx.top').rstrip('/')
-            body = f"店铺：{compact(remark) or '未命名店铺'}\n需要人工处理：{REASONS.get(task['reason'],'待核实')}\n订单尾号：{task['order_id'][-4:] or '待确认'}\n待办：{task_id}\n请在账号管理的通知与待办中处理。\n{base}/#support={task_id}"
+            if task['reason'] in ('quote_ready', 'intake_guard'):
+                body = (f"店铺：{compact(remark) or '未命名店铺'}\n需要人工处理：{REASONS[task['reason']]}\n"
+                        f"待办：{task_id}\n{base}/static/quote-tasks.html#{task_id}")
+            else:
+                body = f"店铺：{compact(remark) or '未命名店铺'}\n需要人工处理：{REASONS.get(task['reason'],'待核实')}\n订单尾号：{task['order_id'][-4:] or '待确认'}\n待办：{task_id}\n请在账号管理的通知与待办中处理。\n{base}/#support={task_id}"
             result = await send_channel(live, channel['type'], json.loads(channel['config']), body)
             with self.db.lock, self.db.conn:
                 self.db.conn.execute('UPDATE support_receipts SET state=?,updated_at=? WHERE id=?', (result,time.time(),receipt_id))

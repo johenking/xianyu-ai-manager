@@ -8,7 +8,7 @@ from urllib.parse import urlsplit
 from fastapi import Depends, HTTPException
 from pydantic import BaseModel, Field
 
-from support_handoff import SupportService, send_channel
+from support_handoff import REASONS, SupportService, send_channel
 
 FIELDS = {
     'bark': ('server_url','device_key'), 'feishu': ('webhook_url',),
@@ -168,6 +168,22 @@ def install(router, auth, get_db):
             return svc.query('SELECT id,reason,question,state,created_at,updated_at FROM support_tasks WHERE cookie_id=? ORDER BY created_at DESC LIMIT 100',(cookie_id,))
         except PermissionError as exc:
             raise error(exc)
+
+    @router.get('/support/quote-tasks')
+    def quote_tasks(user=Depends(auth)):
+        rows = service().query("""SELECT t.id,t.reason,t.state,t.created_at,t.evidence,
+                   COALESCE(NULLIF(TRIM(c.remark),''),NULLIF(TRIM(c.xianyu_nick),''),'未命名账号') AS account_name,
+                   COALESCE(NULLIF(i.item_title,''),'未知商品') AS item_title
+            FROM support_tasks t JOIN cookies c ON c.id=t.cookie_id
+            LEFT JOIN item_info i ON i.cookie_id=t.cookie_id AND i.item_id=t.item_id
+            WHERE c.user_id=? AND t.state<>'closed' AND t.reason IN ('quote_ready','intake_guard','buyer_requested')
+              AND CASE WHEN json_valid(t.evidence) THEN json_extract(t.evidence,'$.kind') END='cad_quote_intake'
+            ORDER BY t.created_at DESC,t.id DESC LIMIT 50""", (user['user_id'],))
+        for row in rows:
+            evidence = json.loads(row.pop('evidence'))
+            row.update(reason_label=REASONS[row['reason']], package=evidence.get('package') or {},
+                       images=evidence.get('images') or [], brief=evidence.get('brief') or '')
+        return rows
 
     @router.get('/support/tasks/{task_id}')
     def detail(task_id: str, user=Depends(auth)):

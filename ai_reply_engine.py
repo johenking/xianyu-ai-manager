@@ -3636,15 +3636,14 @@ pricing是包含label、amount、text的数组；faqs是包含question、answer�
             finally:
                 self._clear_model_call_limit()
 
-    def _run_generate_reply_turn(self, lease, worker_slot: AITurnWorkerSlot,
-                                 kwargs: Dict[str, Any]) -> Optional[str]:
+    def _run_generate_reply_turn(self, lease, worker_slot: AITurnWorkerSlot, generate):
         """Worker boundary: keep capacity occupied until the real thread exits."""
         if not worker_slot.mark_started():
             return None
         try:
             with bind_ai_turn(lease):
                 lease.checkpoint('worker_start')
-                result = self.generate_reply(**kwargs)
+                result = generate()
                 lease.checkpoint('worker_complete')
                 return result
         except AITurnAbort:
@@ -3675,19 +3674,7 @@ pricing是包含label、amount、text的数组；faqs是包含question、answer�
                                    event_id: Optional[str] = None,
                                    reply_to_id: Optional[str] = None,
                                    metadata: Optional[Dict[str, Any]] = None) -> Optional[str]:
-        """Run one reply turn with bounded queue, worker capacity and total deadline.
-
-        The total budget starts before capacity admission.  A timed-out coroutine
-        revokes the cooperative worker lease but does *not* release its active
-        slot early; the slot is released only when the underlying thread exits.
-        """
-        import asyncio as _asyncio
-
-        controller = self._turn_budget_controller
-        lease = controller.new_lease()
-        admitted = False
-        worker_task = None
-        worker_slot = None
+        """Run one reply turn with bounded queue, worker capacity and total deadline."""
         kwargs = {
             'message': message,
             'item_info': item_info,
@@ -3707,7 +3694,17 @@ pricing是包含label、amount、text的数组；faqs是包含question、answer�
             'reply_to_id': reply_to_id,
             'metadata': metadata,
         }
+        return await self._run_reply_turn_async(lambda: self.generate_reply(**kwargs))
 
+    async def _run_reply_turn_async(self, generate, *, propagate_errors=False):
+        # 共用原有队列与总时限；超时后工作线程退出前仍占用名额。
+        import asyncio as _asyncio
+
+        controller = self._turn_budget_controller
+        lease = controller.new_lease()
+        admitted = False
+        worker_task = None
+        worker_slot = None
         try:
             try:
                 admitted = await controller.acquire(lease)
@@ -3741,7 +3738,7 @@ pricing是包含label、amount、text的数组；faqs是包含question、answer�
 
             worker_slot = AITurnWorkerSlot(controller, lease)
             worker_task = _asyncio.create_task(
-                _asyncio.to_thread(self._run_generate_reply_turn, lease, worker_slot, kwargs)
+                _asyncio.to_thread(self._run_generate_reply_turn, lease, worker_slot, generate)
             )
             worker_task.add_done_callback(
                 lambda task: self._consume_generate_reply_task(task, worker_slot)
@@ -3785,6 +3782,8 @@ pricing是包含label、amount、text的数组；faqs是包含question、answer�
             raise
         except Exception as e:
             lease.revoke(f'worker_error:{type(e).__name__}')
+            if propagate_errors:
+                raise
             logger.error(f"异步生成回复失败: error_type={type(e).__name__}")
             return None
         finally:

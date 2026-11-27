@@ -1,0 +1,246 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <meta name="color-scheme" content="light dark">
+  <title>CAD 报价待办</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #fafafa; --ink: #181818; --muted: #6a6a6a; --line: #dedede;
+      --accent: #245bb3; --focus-bg: #edf3fe; --button-ink: #fff;
+      --motion: 180ms; --ease: cubic-bezier(.2,.6,.3,1);
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #161616; --ink: #ededed; --muted: #aaa; --line: #3b3b3b;
+        --accent: #8dbbff; --focus-bg: #1d2a3e; --button-ink: #161616;
+      }
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; color: var(--ink); background: var(--bg); font: 16px/1.55 system-ui,sans-serif; }
+    main { max-width: 800px; margin: auto; padding: 24px 16px 48px; }
+    h1 { margin: 0 0 16px; font-size: clamp(24px,5vw,32px); letter-spacing: -.02em; }
+    h2 { margin: 0; font-size: 20px; line-height: 1.3; overflow-wrap: anywhere; }
+    p { margin: 0; }
+    a { color: var(--accent); }
+    button { font: inherit; color: inherit; }
+    :is(a,button):focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; }
+    .status { color: var(--muted); margin: 24px 0; }
+    .status:empty { display: none; }
+    .status a { margin-inline-start: 12px; }
+    .skeleton { margin: 24px 0; animation: appear var(--motion) var(--ease) both; }
+    .skeleton span { display: block; width: 60%; height: 16px; margin: 12px 0; border-radius: 4px; background: var(--line); }
+    .skeleton span + span { width: 36%; }
+    .task {
+      scroll-margin-top: 12px;
+      border-top: 1px solid var(--line);
+      padding: 20px 12px 24px;
+      animation: appear var(--motion) var(--ease) both;
+      transition: opacity var(--motion) var(--ease), transform var(--motion) var(--ease);
+    }
+    .task.highlighted { background: var(--focus-bg); box-shadow: inset 4px 0 var(--accent); }
+    .task.leaving { animation: none; opacity: 0; transform: translateY(-4px); pointer-events: none; }
+    .reason { color: var(--accent); font-size: 14px; font-weight: 650; margin-bottom: 4px; }
+    .meta { display: flex; flex-wrap: wrap; gap: 4px 12px; color: var(--muted); font-size: 14px; margin-top: 8px; }
+    dl { display: grid; grid-template-columns: minmax(92px,auto) minmax(0,1fr); gap: 8px 12px; margin: 16px 0; }
+    dt { color: var(--muted); }
+    dd { margin: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
+    .images { display: grid; grid-template-columns: repeat(auto-fill,minmax(72px,1fr)); gap: 8px; margin: 16px 0; }
+    .images a { display: block; }
+    img { display: block; width: 100%; aspect-ratio: 1; border-radius: 4px; object-fit: cover; background: var(--line); font-size: 12px; }
+    .actions { display: flex; gap: 8px; flex-wrap: wrap; }
+    .actions button {
+      min-height: 44px; padding: 8px 12px; border: 1px solid var(--line);
+      border-radius: 8px; background: var(--bg); cursor: pointer;
+      transition: opacity var(--motion) var(--ease), transform var(--motion) var(--ease);
+    }
+    .actions .primary { background: var(--accent); color: var(--button-ink); border-color: var(--accent); min-width: 112px; }
+    .actions button:active:not(:disabled) { transform: scale(.98); }
+    .actions button:disabled { opacity: .55; cursor: default; }
+    @media (hover:hover) { .actions button:hover:not(:disabled) { opacity: .8; } }
+    .feedback { color: var(--muted); font-size: 14px; margin-top: 8px; }
+    .feedback:empty { margin: 0; }
+    @keyframes appear { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
+    @media (min-width: 640px) { main { padding: 32px 24px 64px; } .task { padding-inline: 20px; } }
+    @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>CAD 报价待办</h1>
+    <p id="status" class="status" role="status">正在加载…</p>
+    <div id="loading" class="skeleton" aria-hidden="true"><span></span><span></span></div>
+    <section id="tasks" aria-label="待办列表"></section>
+  </main>
+  <script>
+    "use strict";
+    const fields = [
+      ["materials", "底图资料"], ["scope", "绘制范围"], ["deliverables", "内容与张数"],
+      ["annotation", "标注"], ["format_version", "格式与版本"], ["deadline", "截止时间"],
+      ["discipline", "专业"], ["buyer_summary", "买家诉求"], ["flags", "标记"],
+    ];
+    const list = document.getElementById("tasks");
+    const status = document.getElementById("status");
+    const loading = document.getElementById("loading");
+    const dateFormat = new Intl.DateTimeFormat("zh-CN", {dateStyle: "medium", timeStyle: "short"});
+    const make = (tag, text, className) => {
+      const node = document.createElement(tag);
+      if (text) node.textContent = text;
+      if (className) node.className = className;
+      return node;
+    };
+    function loginRequired() {
+      loading.hidden = true;
+      list.replaceChildren();
+      const home = make("a", "回首页");
+      home.href = "/";
+      status.replaceChildren("请先登录监控台", home);
+    }
+    function showEmpty() {
+      status.textContent = list.childElementCount ? "" : "暂时没有待报价的需求";
+    }
+    async function request(path, {method = "GET", body} = {}) {
+      const token = localStorage.getItem("auth_token");
+      if (!token) {
+        loginRequired();
+        throw new Error("login");
+      }
+      const headers = {Authorization: `Bearer ${token}`};
+      if (body) headers["Content-Type"] = "application/json";
+      const response = await fetch(path, {
+        method, headers, cache: "no-store", body: body ? JSON.stringify(body) : undefined,
+      });
+      if (response.status === 401) {
+        loginRequired();
+        throw new Error("login");
+      }
+      if (!response.ok) throw new Error("request");
+      return response.json();
+    }
+    function highlight() {
+      list.querySelector(".highlighted")?.classList.remove("highlighted");
+      let id;
+      try { id = decodeURIComponent(location.hash.slice(1)); } catch { return; }
+      const target = document.getElementById(id);
+      if (target?.parentElement === list) {
+        target.classList.add("highlighted");
+        target.scrollIntoView({block: "start"});
+      }
+    }
+    async function copyBrief(brief, button, feedback) {
+      button.disabled = true;
+      feedback.textContent = "";
+      try {
+        await navigator.clipboard.writeText(brief);
+        button.textContent = "已复制";
+        setTimeout(() => { button.textContent = "复制给 GPT"; button.disabled = false; }, 2000);
+      } catch {
+        button.disabled = false;
+        feedback.textContent = "复制失败，请重试。";
+      }
+    }
+    function removeTask(article) {
+      if (!article.isConnected) return;
+      const finish = () => {
+        if (!article.isConnected) return;
+        article.remove();
+        showEmpty();
+      };
+      if (matchMedia("(prefers-reduced-motion: reduce)").matches) return finish();
+      article.classList.add("leaving");
+      article.addEventListener("transitionend", finish, {once: true});
+      setTimeout(finish, 240);
+    }
+    async function closeTask(task, article, button, feedback) {
+      if (!window.confirm("确认已人工接手并关闭这条待办？")) return;
+      button.disabled = true;
+      button.textContent = "正在关闭…";
+      feedback.textContent = "";
+      const path = `/support/tasks/${encodeURIComponent(task.id)}`;
+      try {
+        const result = await request(path, {method: "POST", body: {action: "close", resolution: "已人工接手"}});
+        if (result.state !== "closed") throw new Error("status");
+        removeTask(article);
+      } catch (error) {
+        if (error.message === "login") return;
+        // 请求结果不明时先查询这条待办，不自动重发关闭操作。
+        try {
+          if ((await request(path)).state === "closed") return removeTask(article);
+        } catch (checkError) {
+          if (checkError.message === "login") return;
+        }
+        button.disabled = false;
+        button.textContent = "已接手，关闭待办";
+        feedback.textContent = "未确认关闭，可稍后重试。";
+      }
+    }
+    function taskNode(task) {
+      const article = make("article", "", "task");
+      article.id = task.id;
+      const meta = make("p", "", "meta");
+      const date = new Date(Number(task.created_at) * 1000);
+      meta.append(make("span", task.account_name));
+      if (Number.isFinite(date.getTime())) {
+        const time = make("time", dateFormat.format(date));
+        time.dateTime = date.toISOString();
+        meta.append(time);
+      }
+      article.append(make("p", task.reason_label, "reason"), make("h2", task.item_title), meta);
+      const details = make("dl");
+      for (const [key, label] of fields) {
+        const value = task.package?.[key];
+        const text = key === "flags" ? (Array.isArray(value) && value.join("、") || "无") : (value || "待确认");
+        details.append(make("dt", label), make("dd", text));
+      }
+      article.append(details);
+      const images = make("div", "", "images");
+      for (const image of Array.isArray(task.images) ? task.images : []) {
+        let url;
+        try { url = new URL(image); } catch { continue; }
+        if (url.protocol !== "https:" || url.username || url.password) continue;
+        const link = make("a");
+        link.href = url.href;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        link.setAttribute("aria-label", `打开原图 ${images.childElementCount + 1}`);
+        const thumb = make("img");
+        thumb.alt = `附图 ${images.childElementCount + 1}`;
+        thumb.loading = "lazy";
+        thumb.decoding = "async";
+        thumb.src = url.href;
+        link.append(thumb);
+        images.append(link);
+      }
+      if (images.childElementCount) article.append(images);
+      const actions = make("div", "", "actions");
+      const feedback = make("p", "", "feedback");
+      feedback.setAttribute("role", "status");
+      const copy = make("button", "复制给 GPT", "primary");
+      const close = make("button", "已接手，关闭待办");
+      copy.type = close.type = "button";
+      copy.disabled = !task.brief;
+      copy.addEventListener("click", () => copyBrief(task.brief, copy, feedback));
+      close.addEventListener("click", () => closeTask(task, article, close, feedback));
+      actions.append(copy, close);
+      article.append(actions, feedback);
+      return article;
+    }
+    addEventListener("hashchange", highlight);
+    (async function load() {
+      try {
+        const tasks = await request("/support/quote-tasks");
+        list.replaceChildren(...tasks.map(taskNode));
+        showEmpty();
+        highlight();
+      } catch (error) {
+        if (error.message !== "login") status.textContent = "加载失败，请刷新后重试。";
+      } finally {
+        loading.hidden = true;
+      }
+    })();
+  </script>
+</body>
+</html>

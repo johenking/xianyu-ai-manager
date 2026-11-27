@@ -10102,6 +10102,7 @@ class XianyuLive:
             # Durable handoff is scoped by intent; generic product questions remain answerable.
             from support_handoff import SupportService
             from ai_reply_engine import ai_reply_engine
+            from services import cad_quote_intake
             support = SupportService(db_manager)
 
             # 检查该chat_id是否处于暂停状态
@@ -10112,23 +10113,35 @@ class XianyuLive:
                 logger.info(f"[{msg_time}] 【{self.cookie_id}】【系统】自动回复已暂停，剩余时间: {remaining_minutes}分{remaining_seconds}秒")
                 return
 
-            pending_fact_answer = False
-            if quality_active:
-                session = await asyncio.to_thread(
-                    AIConversationStateService(db_manager).get_session,
-                    self.cookie_id, chat_id, send_user_id, item_id,
-                )
-                pending_fact_answer = bool(
-                    session.get('pending_question_fact_kind')
-                    and int(session.get('pending_question_generation') or 0) == quality_generation
-                    and re.fullmatch(
-                        r'\s*(?:\d{1,7}(?:额度|点数|积分)?|有|有的|没有|没|是的|对)\s*[。！!]*',
-                        str(send_message or ''),
+            cad_active = cad_quote_intake.enabled(ai_reply_engine, self.cookie_id, item_id)
+            if cad_active:
+                from services.ai_turn_budget import AITurnUnavailable
+                from services.chat_send_scheduler import NotSent
+                try:
+                    support_result = await cad_quote_intake.route(
+                        support, self, ai_reply_engine, send_user_id, item_id, chat_id, send_message,
+                        image_refs, event_id=active_quality_event_id, generation=quality_generation,
                     )
+                except AITurnUnavailable as exc:
+                    raise NotSent(f'ai_generation_{exc.reason}') from exc
+            else:
+                pending_fact_answer = False
+                if quality_active:
+                    session = await asyncio.to_thread(
+                        AIConversationStateService(db_manager).get_session,
+                        self.cookie_id, chat_id, send_user_id, item_id,
+                    )
+                    pending_fact_answer = bool(
+                        session.get('pending_question_fact_kind')
+                        and int(session.get('pending_question_generation') or 0) == quality_generation
+                        and re.fullmatch(
+                            r'\s*(?:\d{1,7}(?:额度|点数|积分)?|有|有的|没有|没|是的|对)\s*[。！!]*',
+                            str(send_message or ''),
+                        )
+                    )
+                support_result = None if pending_fact_answer else await support.route(
+                    self, ai_reply_engine, send_user_id, item_id, chat_id, send_message, order_id,
                 )
-            support_result = None if pending_fact_answer else await support.route(
-                self, ai_reply_engine, send_user_id, item_id, chat_id, send_message, order_id,
-            )
             if support_result is not None:
                 import uuid
                 request_id = uuid.uuid4().hex
@@ -10165,7 +10178,7 @@ class XianyuLive:
                         ai_reply_engine.save_conversation(chat_id,self.cookie_id,send_user_id,item_id,'buyer',send_message,
                             order_id=support_result.get('order_id'),source='buyer',delivery_state='received')
                     record = ai_reply_engine._save_conversation_record(chat_id,self.cookie_id,
-                        send_user_id if quality_active else self.myid,item_id,
+                        send_user_id if quality_active or cad_active else self.myid,item_id,
                         'assistant',content,order_id=support_result.get('order_id'),source='system',delivery_state='pending',
                         reply_to_id=active_quality_event_id or None,
                         metadata=quality_history_metadata if quality_active else None)
