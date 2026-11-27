@@ -52,3 +52,9 @@ AI 不报价、不接单、不承诺交期。发送前的本地检查也会拦�
 
 - 只关功能：从 `env/app-a.env` 去掉 `AI_REPLY_QUOTE_INTAKE_ITEMS` 这一行后重建 app-a。
 - 整体回退到上一版镜像：执行发布目录 `_rollback/<release_id>/rollback.sh --authorize-additional-reload`，恢复原 manifest 与 env 并重载一次；数据库不回滚。
+
+## 当前线上
+
+- 版本 `cad-quote-intake-20261127T135913Z`（提交 `c5cbd4f`），2026-11-27 上线，开关只含商品 `1104642008167`；上一版镜像 `france-login-alert-20261001T025717Z`。
+- 上线前数据库备份：容器内 `/app/backups/cad-quote-intake-20261127T135913Z.sqlite3`（完整性检查通过）。
+- 回滚包：`/opt/app-suite-cloud/releases/cutover-20260827/_rollback/cad-quote-intake-20261127T135913Z/rollback.sh --authorize-additional-reload`。
