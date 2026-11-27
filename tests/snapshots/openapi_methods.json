@@ -1,0 +1,658 @@
+{
+  "/admin/backup/download": [
+    "GET"
+  ],
+  "/admin/backup/list": [
+    "GET"
+  ],
+  "/admin/backup/upload": [
+    "POST"
+  ],
+  "/admin/cookies": [
+    "GET"
+  ],
+  "/admin/data/{table_name}": [
+    "DELETE",
+    "GET"
+  ],
+  "/admin/data/{table_name}/{record_id}": [
+    "DELETE"
+  ],
+  "/admin/log-files": [
+    "GET"
+  ],
+  "/admin/logs": [
+    "GET"
+  ],
+  "/admin/logs/export": [
+    "GET"
+  ],
+  "/admin/reload-cache": [
+    "POST"
+  ],
+  "/admin/risk-control-logs": [
+    "GET"
+  ],
+  "/admin/stats": [
+    "GET"
+  ],
+  "/admin/users": [
+    "GET"
+  ],
+  "/admin/users/{user_id}": [
+    "DELETE"
+  ],
+  "/ai-item-knowledge/{cookie_id}/{item_id}": [
+    "GET"
+  ],
+  "/ai-item-knowledge/{cookie_id}/{item_id}/copy": [
+    "POST"
+  ],
+  "/ai-item-knowledge/{cookie_id}/{item_id}/draft": [
+    "PUT"
+  ],
+  "/ai-item-knowledge/{cookie_id}/{item_id}/generate": [
+    "POST"
+  ],
+  "/ai-item-knowledge/{cookie_id}/{item_id}/publish": [
+    "POST"
+  ],
+  "/ai-item-knowledge/{cookie_id}/{item_id}/rollback/{version}": [
+    "POST"
+  ],
+  "/ai-item-knowledge/{cookie_id}/{item_id}/versions": [
+    "GET"
+  ],
+  "/ai-reply-lab/reply/{cookie_id}": [
+    "POST"
+  ],
+  "/ai-reply-lab/save/{cookie_id}": [
+    "POST"
+  ],
+  "/ai-reply-settings": [
+    "GET"
+  ],
+  "/ai-reply-settings/{cookie_id}": [
+    "GET",
+    "PUT"
+  ],
+  "/ai-reply-test/{cookie_id}": [
+    "POST"
+  ],
+  "/ai-training-rules/{cookie_id}": [
+    "GET",
+    "POST"
+  ],
+  "/ai-training-rules/{cookie_id}/{rule_id}": [
+    "DELETE",
+    "PATCH"
+  ],
+  "/analytics/buyers": [
+    "GET"
+  ],
+  "/analytics/items/metrics/status": [
+    "GET"
+  ],
+  "/analytics/items/metrics/sync": [
+    "POST"
+  ],
+  "/analytics/items/performance": [
+    "GET"
+  ],
+  "/analytics/items/traffic": [
+    "GET"
+  ],
+  "/analytics/orders": [
+    "GET"
+  ],
+  "/analytics/orders/valid": [
+    "GET"
+  ],
+  "/analytics/traffic": [
+    "GET"
+  ],
+  "/api/accounts/{cid}/renewal-binding": [
+    "POST"
+  ],
+  "/api/accounts/{cookie_id}/session-refresh": [
+    "POST"
+  ],
+  "/api/accounts/{cookie_id}/session-refresh/cancel": [
+    "POST"
+  ],
+  "/api/accounts/{cookie_id}/session-refresh/show-browser": [
+    "POST"
+  ],
+  "/api/accounts/{cookie_id}/session-status": [
+    "GET"
+  ],
+  "/api/admin/registration/enabled": [
+    "PUT"
+  ],
+  "/api/admin/registration/invites": [
+    "GET",
+    "POST"
+  ],
+  "/api/admin/registration/invites/{invite_id}": [
+    "DELETE"
+  ],
+  "/api/admin/registration/limit": [
+    "PUT"
+  ],
+  "/api/admin/registration/status": [
+    "GET"
+  ],
+  "/api/admin/registration/users": [
+    "GET"
+  ],
+  "/api/admin/registration/users/{user_id}": [
+    "PUT"
+  ],
+  "/api/ai/providers": [
+    "GET",
+    "POST"
+  ],
+  "/api/ai/providers/discover-models": [
+    "POST"
+  ],
+  "/api/ai/providers/{profile_id}": [
+    "DELETE",
+    "PUT"
+  ],
+  "/api/ai/providers/{profile_id}/models/refresh": [
+    "POST"
+  ],
+  "/api/ai/providers/{profile_id}/test": [
+    "POST"
+  ],
+  "/api/ai/reply-strategies": [
+    "GET",
+    "PUT"
+  ],
+  "/api/ai/reply-strategies/{prompt_type}": [
+    "PUT"
+  ],
+  "/api/auth/captcha": [
+    "POST"
+  ],
+  "/api/auth/email-code": [
+    "POST"
+  ],
+  "/api/auth/password-reset": [
+    "POST"
+  ],
+  "/api/auth/password-reset/verify-code": [
+    "POST"
+  ],
+  "/api/auth/registration-config": [
+    "GET"
+  ],
+  "/api/browser-extension/import": [
+    "POST"
+  ],
+  "/api/browser-extension/pairings": [
+    "POST"
+  ],
+  "/api/browser-extension/pairings/{pairing_id}": [
+    "GET"
+  ],
+  "/api/check-default-password": [
+    "GET"
+  ],
+  "/api/client-browser/challenges": [
+    "POST"
+  ],
+  "/api/client-browser/devices": [
+    "GET",
+    "POST"
+  ],
+  "/api/client-browser/devices/{device_id}": [
+    "DELETE"
+  ],
+  "/api/client-browser/import": [
+    "POST"
+  ],
+  "/api/client-browser/renewal/challenge": [
+    "POST"
+  ],
+  "/api/client-browser/renewal/claim": [
+    "POST"
+  ],
+  "/api/client-browser/renewal/{task_id}/result": [
+    "POST"
+  ],
+  "/api/client-browser/sessions": [
+    "POST"
+  ],
+  "/api/client-browser/sessions/{session_id}": [
+    "GET"
+  ],
+  "/api/client-browser/sessions/{session_id}/cancel": [
+    "POST"
+  ],
+  "/api/client-browser/sessions/{session_id}/challenge": [
+    "POST"
+  ],
+  "/api/client-browser/sessions/{session_id}/confirm": [
+    "POST"
+  ],
+  "/api/dashboard/summary": [
+    "GET"
+  ],
+  "/api/default-reply/{cid}": [
+    "DELETE",
+    "GET",
+    "PUT"
+  ],
+  "/api/default-reply/{cid}/clear-records": [
+    "POST"
+  ],
+  "/api/diagnostics/auto-reply/{cookie_id}": [
+    "GET"
+  ],
+  "/api/official-login/sessions": [
+    "POST"
+  ],
+  "/api/official-login/sessions/{session_id}": [
+    "GET"
+  ],
+  "/api/official-login/sessions/{session_id}/cancel": [
+    "POST"
+  ],
+  "/api/official-login/sessions/{session_id}/image": [
+    "GET"
+  ],
+  "/api/official-login/sessions/{session_id}/interact": [
+    "POST"
+  ],
+  "/api/official-login/sessions/{session_id}/show-browser": [
+    "POST"
+  ],
+  "/api/orders": [
+    "GET"
+  ],
+  "/api/orders/import": [
+    "POST"
+  ],
+  "/api/orders/manual-ship": [
+    "POST"
+  ],
+  "/api/orders/refresh": [
+    "POST"
+  ],
+  "/api/orders/sync": [
+    "POST"
+  ],
+  "/api/orders/{order_id}": [
+    "DELETE",
+    "GET",
+    "PUT"
+  ],
+  "/api/orders/{order_id}/item-image": [
+    "GET"
+  ],
+  "/api/orders/{order_id}/refresh": [
+    "POST"
+  ],
+  "/api/settings/sections/{section}": [
+    "PUT"
+  ],
+  "/api/settings/summary": [
+    "GET"
+  ],
+  "/api/settings/user-basic": [
+    "PUT"
+  ],
+  "/api/settings/user-summary": [
+    "GET"
+  ],
+  "/api/settings/verify/smtp/confirm": [
+    "POST"
+  ],
+  "/api/settings/verify/{section}": [
+    "POST"
+  ],
+  "/backup/export": [
+    "GET"
+  ],
+  "/backup/import": [
+    "POST"
+  ],
+  "/cards": [
+    "GET",
+    "POST"
+  ],
+  "/cards/{card_id}": [
+    "DELETE",
+    "GET",
+    "PUT"
+  ],
+  "/cards/{card_id}/api/validate": [
+    "POST"
+  ],
+  "/cards/{card_id}/image": [
+    "PUT"
+  ],
+  "/cards/{card_id}/stock/import": [
+    "POST"
+  ],
+  "/change-admin-password": [
+    "POST"
+  ],
+  "/change-password": [
+    "POST"
+  ],
+  "/cookie/{cid}/account-info": [
+    "POST"
+  ],
+  "/cookie/{cid}/details": [
+    "GET"
+  ],
+  "/cookies": [
+    "GET",
+    "POST"
+  ],
+  "/cookies/check": [
+    "GET"
+  ],
+  "/cookies/details": [
+    "GET"
+  ],
+  "/cookies/{cid}": [
+    "DELETE",
+    "PUT"
+  ],
+  "/cookies/{cid}/auto-confirm": [
+    "GET",
+    "PUT"
+  ],
+  "/cookies/{cid}/auto-rate": [
+    "PUT"
+  ],
+  "/cookies/{cid}/cookie-refresh-settings": [
+    "PUT"
+  ],
+  "/cookies/{cid}/login-info": [
+    "PUT"
+  ],
+  "/cookies/{cid}/pause-duration": [
+    "GET",
+    "PUT"
+  ],
+  "/cookies/{cid}/remark": [
+    "GET",
+    "PUT"
+  ],
+  "/cookies/{cid}/status": [
+    "PUT"
+  ],
+  "/debug/keywords-table-info": [
+    "GET"
+  ],
+  "/default-replies": [
+    "GET"
+  ],
+  "/default-replies/{cid}": [
+    "DELETE",
+    "GET",
+    "PUT"
+  ],
+  "/default-replies/{cid}/clear-records": [
+    "POST"
+  ],
+  "/delivery-rules": [
+    "GET",
+    "POST"
+  ],
+  "/delivery-rules/{rule_id}": [
+    "DELETE",
+    "GET",
+    "PUT"
+  ],
+  "/face-verification/screenshot/{account_id}": [
+    "DELETE",
+    "GET"
+  ],
+  "/fulfillment-records": [
+    "GET"
+  ],
+  "/fulfillment-records/{payload_id}/resend": [
+    "POST"
+  ],
+  "/geetest/register": [
+    "GET"
+  ],
+  "/geetest/validate": [
+    "POST"
+  ],
+  "/generate-captcha": [
+    "POST"
+  ],
+  "/health": [
+    "GET"
+  ],
+  "/health/live": [
+    "GET"
+  ],
+  "/health/ready": [
+    "GET"
+  ],
+  "/internal/invite/mark-fulfilled": [
+    "POST"
+  ],
+  "/internal/invite/operations/{operation_key}": [
+    "GET"
+  ],
+  "/internal/invite/order-events": [
+    "POST"
+  ],
+  "/internal/invite/send-message": [
+    "POST"
+  ],
+  "/item-reply/batch": [
+    "DELETE"
+  ],
+  "/item-reply/{cookie_id}/{item_id}": [
+    "DELETE",
+    "GET",
+    "PUT"
+  ],
+  "/itemReplays": [
+    "GET"
+  ],
+  "/itemReplays/cookie/{cookie_id}": [
+    "GET"
+  ],
+  "/items": [
+    "GET"
+  ],
+  "/items/batch": [
+    "DELETE"
+  ],
+  "/items/cookie/{cookie_id}": [
+    "GET"
+  ],
+  "/items/delivery-bindings/batch": [
+    "POST"
+  ],
+  "/items/delivery-modes/batch": [
+    "POST"
+  ],
+  "/items/get-all-from-account": [
+    "POST"
+  ],
+  "/items/get-by-page": [
+    "POST"
+  ],
+  "/items/{cid}": [
+    "GET"
+  ],
+  "/items/{cookie_id}/{item_id}": [
+    "DELETE",
+    "GET",
+    "PUT"
+  ],
+  "/items/{cookie_id}/{item_id}/delivery-binding": [
+    "PUT"
+  ],
+  "/items/{cookie_id}/{item_id}/delivery-mode": [
+    "PUT"
+  ],
+  "/items/{cookie_id}/{item_id}/invite-auto-fulfillment": [
+    "PUT"
+  ],
+  "/items/{cookie_id}/{item_id}/multi-quantity-delivery": [
+    "PUT"
+  ],
+  "/items/{cookie_id}/{item_id}/multi-spec": [
+    "PUT"
+  ],
+  "/keywords-export/{cid}": [
+    "GET"
+  ],
+  "/keywords-import/{cid}": [
+    "POST"
+  ],
+  "/keywords-with-item-id/{cid}": [
+    "GET",
+    "POST"
+  ],
+  "/keywords-with-type/{cid}": [
+    "GET"
+  ],
+  "/keywords/{cid}": [
+    "GET",
+    "POST"
+  ],
+  "/keywords/{cid}/image": [
+    "POST"
+  ],
+  "/keywords/{cid}/{index}": [
+    "DELETE"
+  ],
+  "/login": [
+    "POST"
+  ],
+  "/login-info-settings": [
+    "PUT"
+  ],
+  "/login-info-status": [
+    "GET"
+  ],
+  "/logout": [
+    "POST"
+  ],
+  "/logs": [
+    "GET"
+  ],
+  "/logs/clear": [
+    "POST"
+  ],
+  "/logs/stats": [
+    "GET"
+  ],
+  "/message-notifications": [
+    "GET"
+  ],
+  "/message-notifications/account/{cid}": [
+    "DELETE"
+  ],
+  "/message-notifications/{cid}": [
+    "GET",
+    "POST"
+  ],
+  "/message-notifications/{notification_id}": [
+    "DELETE"
+  ],
+  "/notification-channels": [
+    "GET",
+    "POST"
+  ],
+  "/notification-channels/{channel_id}": [
+    "DELETE",
+    "GET",
+    "PUT"
+  ],
+  "/official-window-login": [
+    "POST"
+  ],
+  "/official-window-login/cancel/{session_id}": [
+    "POST"
+  ],
+  "/official-window-login/check/{session_id}": [
+    "GET"
+  ],
+  "/password-login": [
+    "POST"
+  ],
+  "/password-login/check/{session_id}": [
+    "GET"
+  ],
+  "/qr-login/cancel/{session_id}": [
+    "POST"
+  ],
+  "/qr-login/check/{session_id}": [
+    "GET"
+  ],
+  "/qr-login/continue/{session_id}": [
+    "POST"
+  ],
+  "/qr-login/generate": [
+    "POST"
+  ],
+  "/qr-login/interact/{session_id}": [
+    "POST"
+  ],
+  "/qr-login/verification-image/{session_id}": [
+    "GET"
+  ],
+  "/register": [
+    "POST"
+  ],
+  "/registration-settings": [
+    "PUT"
+  ],
+  "/registration-status": [
+    "GET"
+  ],
+  "/risk-control-logs": [
+    "GET"
+  ],
+  "/risk-control-logs/{log_id}": [
+    "DELETE"
+  ],
+  "/send-message": [
+    "POST"
+  ],
+  "/send-verification-code": [
+    "POST"
+  ],
+  "/system-settings": [
+    "GET"
+  ],
+  "/system-settings/public": [
+    "GET"
+  ],
+  "/system-settings/{key}": [
+    "PUT"
+  ],
+  "/system/reload-cache": [
+    "POST"
+  ],
+  "/upload-image": [
+    "POST"
+  ],
+  "/user-settings": [
+    "GET"
+  ],
+  "/user-settings/{key}": [
+    "GET",
+    "PUT"
+  ],
+  "/verify": [
+    "GET"
+  ],
+  "/verify-captcha": [
+    "POST"
+  ]
+}
