@@ -2,3 +2,9 @@
 __pycache__/
 *.pyc
 .pytest_cache/
+# 本地测试用配置与线上取回的静态依赖，不入库
+global_config.yml
+static/xianyu_js_version_2.js
+data/
+logs/
+realtime*.log
