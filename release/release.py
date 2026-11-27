@@ -32,6 +32,8 @@ MANIFEST = RELEASE / "manifest.env"
 ENV_FILE = RELEASE / "env" / "app-a.env"
 ENV_KEY = "AI_REPLY_QUOTE_INTAKE_ITEMS"
 ROOT_PATTERN = re.compile(r"^/home/ubuntu/cad-quote-intake-\d{8}T\d{6}Z$")
+# 回滚只用落盘在发布目录 _rollback 下的自包含副本，不依赖上传目录
+ROLLBACK_PATTERN = re.compile(r"^/opt/app-suite-cloud/releases/cutover-20260827/_rollback/cad-quote-intake-\d{8}T\d{6}Z$")
 
 
 def require(ok, message):
@@ -134,6 +136,8 @@ def baseline(manifest):
     require(manifest_image(MANIFEST.read_bytes()) == manifest["base_image"], "manifest_image_changed")
     for rel, digest in manifest["base_files"].items():
         require(container_hash(CONTAINER, "/app/" + rel) == digest, "runtime_base_file_changed:" + rel)
+    for rel in manifest["new_files"]:
+        require(container_hash(CONTAINER, "/app/" + rel) is None, "runtime_new_file_exists:" + rel)
     env_raw = ENV_FILE.read_bytes()
     require(not re.search(rb"^" + ENV_KEY.encode() + rb"=", env_raw, re.M), "env_key_already_present")
     health = ready()
@@ -202,22 +206,23 @@ def isolated_startup(manifest, image_id):
 
 def backup_database(release_id):
     script = (
-        "import sqlite3,glob,os\n"
-        "p=[x for x in glob.glob('/app/data/*.db') if 'xianyu' in x][0]\n"
+        "import sqlite3,os\n"
+        "p=os.environ.get('DB_PATH') or '/app/data/xianyu_data.db'\n"
+        "assert os.path.getsize(p)>0, p\n"
         f"b='/app/backups/{release_id}.sqlite3'\n"
         "assert not os.path.exists(b)\n"
         "s=sqlite3.connect(p,timeout=30);d=sqlite3.connect(b);s.backup(d);d.close();os.chmod(b,0o600)\n"
         "r=sqlite3.connect('file:'+b+'?mode=ro',uri=True).execute('PRAGMA quick_check').fetchone()[0]\n"
-        "print(b, os.path.getsize(b), r)\n"
+        "print(p, b, os.path.getsize(b), r)\n"
     )
     out = run(["docker", "exec", "-i", CONTAINER, "python3", "-"], data=script.encode(), timeout=180).decode().split()
     require(out[-1] == "ok", "backup_quick_check_failed")
-    return {"path": out[0], "bytes": int(out[1]), "quick_check": out[2]}
+    return {"source": out[0], "path": out[1], "bytes": int(out[2]), "quick_check": out[3]}
 
 
-def rollback_wrapper(rollback_dir: Path, root: Path):
+def rollback_wrapper(rollback_dir: Path):
     return ("#!/bin/sh\nset -eu\nexec python3 " + shlex.quote(str(rollback_dir / "release.py"))
-            + " rollback --root " + shlex.quote(str(root)) + " \"$@\"\n")
+            + " rollback --root " + shlex.quote(str(rollback_dir)) + " \"$@\"\n")
 
 
 def compose_once(root: Path, image: str, name: str):
@@ -255,12 +260,14 @@ def apply(root: Path):
         manifest_raw, env_raw = MANIFEST.read_bytes(), ENV_FILE.read_bytes()
         atomic(rollback_dir / "original-config" / "manifest.env", manifest_raw, 0o600)
         atomic(rollback_dir / "original-config" / "app-a.env", env_raw, 0o600)
-        atomic(rollback_dir / "rollback.sh", rollback_wrapper(rollback_dir, root).encode(), 0o700)
+        atomic(rollback_dir / "rollback.sh", rollback_wrapper(rollback_dir).encode(), 0o700)
         prepared = {"status": "PASS", "recorded_utc": now(), "baseline": current, "backup": backup,
                     "rollback_dir": str(rollback_dir), "manifest_mode": MANIFEST.stat().st_mode & 0o777,
                     "env_mode": ENV_FILE.stat().st_mode & 0o777}
         save(root / "PREPARED.json", prepared)
         save(rollback_dir / "PREPARED.json", prepared)
+        save(rollback_dir / "ATTEMPT.json", {"status": "RECORDED", "recorded_utc": now(),
+                                             "instruction": "失败时执行本目录 rollback.sh --authorize-additional-reload"})
         new_env = env_raw if env_raw.endswith(b"\n") else env_raw + b"\n"
         new_env += f"{ENV_KEY}={manifest['env_value']}\n".encode()
         atomic(ENV_FILE, new_env, prepared["env_mode"])
@@ -302,20 +309,27 @@ def verify(root: Path):
 
 def rollback(root: Path, authorized: bool):
     require(authorized, "rollback_requires_authorize_additional_reload")
-    manifest = load(root)
+    require(ROLLBACK_PATTERN.fullmatch(str(root)) is not None, "rollback_root_must_be_rollback_dir")
+    manifest = json.loads((root / "release.json").read_text())
     prepared = json.loads((root / "PREPARED.json").read_text())
-    rollback_dir = Path(prepared["rollback_dir"])
+    require(root.name == manifest["release_id"], "release_identity_mismatch")
+    original_manifest = (root / "original-config" / "manifest.env").read_bytes()
+    original_env = (root / "original-config" / "app-a.env").read_bytes()
+    require(manifest_image(original_manifest) == manifest["base_image"], "rollback_manifest_invalid")
+    require(sha_bytes(original_manifest) == prepared["baseline"]["manifest_sha256"], "rollback_manifest_hash_mismatch")
+    require(sha_bytes(original_env) == prepared["baseline"]["env_sha256"], "rollback_env_hash_mismatch")
     with LOCK.open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        require(manifest_image(MANIFEST.read_bytes()) == manifest["image"], "manifest_pointer_changed")
-        original_manifest = (rollback_dir / "original-config" / "manifest.env").read_bytes()
-        original_env = (rollback_dir / "original-config" / "app-a.env").read_bytes()
-        require(manifest_image(original_manifest) == manifest["base_image"], "rollback_manifest_invalid")
+        current_manifest = manifest_image(MANIFEST.read_bytes())
+        # 只允许回滚本次发布写过的状态：指针是新镜像或仍是旧镜像（中途失败）
+        require(current_manifest in (manifest["image"], manifest["base_image"]), "manifest_pointer_unknown")
         atomic(ENV_FILE, original_env, prepared["env_mode"])
         atomic(MANIFEST, original_manifest, prepared["manifest_mode"])
         compose_once(root, manifest["base_image"], "ROLLBACK_RELOAD.json")
         after = inspect(CONTAINER)
         require(after["Image"] == manifest["base_image_id"], "old_image_not_loaded")
+        env = after["Config"].get("Env") or []
+        require(not any(item.startswith(ENV_KEY + "=") for item in env), "env_key_still_loaded")
         result = {"status": "PASS", "recorded_utc": now(), "image_id": after["Image"], "ready": ready(),
                   "database_restored": False}
         save(root / "ROLLED_BACK.json", result)
