@@ -14,7 +14,7 @@
 - 名单外商品的行为必须与原来一致；`AI_REPLY_QUOTE_INTAKE_ITEMS` 为空时所有路径不变。
 - 改动了运行文件就要进 `release/make_bundle.sh` 的清单；脚本发现清单漏文件或工作区未提交会直接停下。
 - 发给买家的话术都要过 `check_reply`；新增话术或门禁规则时补命中和放行两类测试。
-- 本仓库没有远端；主仓库 `咸鱼监控台` 还没合入本功能，从主仓库发版前要先移植。
+- 本仓库没有远端；主仓库 `咸鱼监控台` 以分支 `live/cad-quote-intake-20261127` 收录本仓库历史。本仓库有新提交时，在主仓库 `git fetch /Users/mac/Projects/xianyu-cad-intake master:live/cad-quote-intake-20261127` 同步。
 
 ## 发布
 
