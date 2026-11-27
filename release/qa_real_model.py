@@ -4,6 +4,8 @@
 只输出回复文本、阶段和检查结果，不输出任何账号标识或密钥。
 """
 import asyncio
+import base64
+import os
 import json
 import sys
 import types
@@ -24,6 +26,22 @@ row = db_manager.conn.execute(
     "SELECT cookie_id, item_id, item_image FROM item_info WHERE item_title='CAD施工图急单一小时出图'"
 ).fetchone()
 COOKIE, ITEM, COVER = row[0], row[1], (row[2] or '').replace('http://', 'https://')
+# 试跑用的户型示意图：只在试跑进程里把这个测试地址换成本地图片，真实图片链路不变。
+DRAWING = 'https://img.alicdn.com/qa/cad-drawing.png'
+_DRAWING_FILE = '/qa/qa_drawing.png'
+_original_prepare = ai_reply_engine._prepare_image_parts
+
+
+def _prepare_with_drawing(settings, refs):
+    urls = [(r.get('url') if isinstance(r, dict) else getattr(r, 'url', None)) for r in refs or []]
+    if DRAWING in urls and os.path.exists(_DRAWING_FILE):
+        with open(_DRAWING_FILE, 'rb') as fh:
+            data = base64.b64encode(fh.read()).decode('ascii')
+        return [{'type': 'image_url', 'image_url': {'url': f'data:image/png;base64,{data}'}}]
+    return _original_prepare(settings, refs)
+
+
+ai_reply_engine._prepare_image_parts = _prepare_with_drawing
 support = SupportService(db_manager)
 live = types.SimpleNamespace(cookie_id=COOKIE)
 
@@ -37,6 +55,24 @@ SCENARIOS = {
         ('对', None),
         ('对的，没问题', None),
         ('好了没，多少钱', None),
+    ],
+    '复述后改需求': [
+        ('在吗，能画CAD吗', None),
+        ('[图片]', [DRAWING]),
+        ('按这张平面图出客厅吊顶图，一张', None),
+        ('dwg 2018版加pdf，周五前要', None),
+        ('刚才说错了，改画厨房吊顶', None),
+        ('对', None),
+        ('对', None),
+    ],
+    '复述后直接确认': [
+        ('[图片]', [DRAWING]),
+        ('按这张平面图出主卧和次卧的地面铺装图，一张，dwg2018加pdf，下周三前要', None),
+        ('对', None),
+        ('对的', None),
+    ],
+    '方括号需求': [
+        ('[只画客厅立面图两张]', None),
     ],
     '问价+敏感词': [
         ('多少钱啊，这是我的毕设作业，明天就要交', None),
@@ -82,7 +118,7 @@ async def main():
                 'fail_count': state.get('fail_count'),
             })
         package = state.get('package') or {}
-        report.append({'scenario': name, 'turns': rows, 'package': package,
+        report.append({'scenario': name, 'turns': rows, 'package': package, 'recap': state.get('recap'),
                        'images': len(state.get('images') or [])})
     print('QA_JSON ' + json.dumps(report, ensure_ascii=False))
 
