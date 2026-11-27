@@ -19,11 +19,11 @@ changed=(XianyuAutoAsync.py ai_reply_engine.py support_api.py support_handoff.py
 added=(services/cad_quote_intake.py static/quote-tasks.html)
 for f in $changed $added; do
   mkdir -p "$root/candidate/${f:h}"
-  git show "$sha:$f" > "$root/candidate/$f"
+  git show "${sha}:$f" > "$root/candidate/$f"
 done
-git show "$sha:release/release.py" > "$root/release.py"
+git show "${sha}:release/release.py" > "$root/release.py"
 # 清单之外的源码改动必须为零，否则说明打包清单漏了文件。
-extra=$(git diff --name-only "master...$sha" | grep -vE '^(docs|tests|release)/|^\.gitignore$' | grep -vxF -f <(printf '%s\n' $changed $added) || true)
+extra=$(git diff --name-only "master...${sha}" | grep -vE '^(docs|tests|release)/|^\.gitignore$' | grep -vxF -f <(printf '%s\n' $changed $added) || true)
 if [[ -n "$extra" ]]; then
   echo "发布清单漏了这些改动文件：$extra" >&2
   exit 3
