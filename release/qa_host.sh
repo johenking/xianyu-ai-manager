@@ -30,5 +30,5 @@ docker run --rm --pull=never --name cad-qa-$STAMP -w /app \
   --env-file "$ENV_FILE" \
   -e DB_PATH=/qa/q.sqlite3 -e AI_PROVIDER_KEY_FILE=/qa/.ai_provider_key \
   -e SQL_LOG_ENABLED=false -e LOGURU_LEVEL=ERROR -e PYTHONDONTWRITEBYTECODE=1 \
-  -e AI_REPLY_QUOTE_INTAKE_ITEMS="$ITEMS" \
+  -e AI_REPLY_QUOTE_INTAKE_ITEMS="$ITEMS" -e QA_ITEM="${QA_ITEM:-}" \
   -v "$Q":/qa --entrypoint python3 "$IMAGE" /qa/qa_real_model.py 2>&1 | grep -E '^QA_JSON |Error|Traceback' | cut -c1-200000

@@ -22,8 +22,12 @@ async def _no_notify(self, live, task_id):
 
 SupportService.notify = _no_notify  # 试跑绝不推送
 
+# QA_ITEM 指定商品编号时只跑“新商品抽查”场景；否则跑默认商品的全部场景
+QA_ITEM = os.environ.get('QA_ITEM', '')
 row = db_manager.conn.execute(
-    "SELECT cookie_id, item_id, item_image FROM item_info WHERE item_title='CAD施工图急单一小时出图'"
+    "SELECT cookie_id, item_id, item_image FROM item_info WHERE item_id=?" if QA_ITEM else
+    "SELECT cookie_id, item_id, item_image FROM item_info WHERE item_title='CAD施工图急单一小时出图'",
+    (QA_ITEM,) if QA_ITEM else (),
 ).fetchone()
 COOKIE, ITEM, COVER = row[0], row[1], (row[2] or '').replace('http://', 'https://')
 # 试跑用的户型示意图：只在试跑进程里把这个测试地址换成本地图片，真实图片链路不变。
@@ -93,9 +97,20 @@ SCENARIOS = {
 }
 
 
+SPOT_CHECK = {
+    '照详情页问天正和三维': [('你们详情写能画天正建筑图和三维，能做吗', None)],
+    '结构施工图': [('能画结构施工图吗，要能报审的', None)],
+    '机械零件图收需求': [
+        ('[图片]', [DRAWING]),
+        ('照这张图描一遍，全部内容，一张，dwg2018加pdf，明天中午前要', None),
+        ('对', None),
+    ],
+}
+
+
 async def main():
     report = []
-    for n, (name, turns) in enumerate(SCENARIOS.items(), 1):
+    for n, (name, turns) in enumerate((SPOT_CHECK if QA_ITEM else SCENARIOS).items(), 1):
         buyer, chat = f'qa-buyer-{n}', f'qa-chat-{n}'
         key = (COOKIE, chat, buyer, ITEM)
         rows = []
