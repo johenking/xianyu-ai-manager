@@ -27,7 +27,10 @@ PACKAGE = {
     "annotation": "基础尺寸", "discipline": "建筑室内", "flags": ["急单"],
     "buyer_summary": "按图绘制客厅",
 }
-CONFIRM = "按这张图画客厅平面图一张，麻烦回对确认哈。"
+CONFIRM = (
+    "我复述下需求：\n1. 底图：清晰平面图\n2. 范围：客厅\n3. 内容：一张平面图\n"
+    "4. 格式：DWG（2018）+PDF\n5. 截止：周五下午\n没问题回个“对”，我交给店主看图报价～"
+)
 QUOTE = "收到～我这边看下图，稍后给你准确报价"
 FAILURE = "收到～我看一下，稍等哈"
 GUARD = "收到，我看一下哈"
@@ -98,10 +101,10 @@ def pending(shop):
     return shop.support.query("SELECT * FROM support_tasks WHERE state<>'closed' ORDER BY created_at")
 
 
-def receive(shop, message, event=None, *, cad_inbound=True):
+def receive(shop, message, event=None, *, cad_inbound=True, images=(), event_id=""):
     return asyncio.run(shop.live._process_chat_message_reply(
-        {}, shop.live.ws, "买家", KEY[2], message, KEY[3], KEY[1], "现在", quality_event=event,
-        cad_inbound=cad_inbound,
+        {}, shop.live.ws, "买家", KEY[2], message, KEY[3], KEY[1], "现在", image_refs=images, quality_event=event,
+        cad_inbound=cad_inbound, cad_event_id=event_id,
     ))
 
 
@@ -134,7 +137,7 @@ def test_off_scope_uses_existing_support_route(shop, monkeypatch, setting, ai_en
     ("半小时搞定", "collecting", "交期承诺"),
     ("图" * 121, "collecting", "长度"),
     ("图" * 121, "declined", "长度"),
-    ("图" * 181, "confirming", "长度"),
+    ("图" * 221, "confirming", "长度"),
 ])
 def test_reply_guard(text, stage, violation):
     from services.cad_quote_intake import check_reply
@@ -144,7 +147,7 @@ def test_reply_guard(text, stage, violation):
 @pytest.mark.parametrize("text,stage", [
     ("可以先发张图，并圈出要画的部分吗？", "collecting"),
     ("看图后给你准确报价", "collecting"),
-    ("图" * 180, "confirming"), (QUOTE, "confirming"),
+    ("图" * 220, "confirming"), (QUOTE, "confirming"),
     (HUMAN, "human"), (GUARD, "collecting"), (FAILURE, "collecting"),
 ])
 def test_guard_allows_questions_and_fixed_replies(text, stage):
@@ -216,10 +219,11 @@ def test_scope_conflict_does_not_modify_someone_elses_task(shop):
     shop.notify.assert_not_awaited()
 
 
-def test_close_restarts_intake_without_old_package_images_or_history(shop):
+def test_close_restarts_intake_without_old_package_images_or_history(shop, monkeypatch):
+    monkeypatch.setattr(shop.engine, "_prepare_image_parts", Mock(return_value=[]))
     shop.model.return_value = model_reply(CONFIRM, "confirming", PACKAGE)
-    receive(shop, "上次订单的参考资料")
-    assert route(shop, "对", [ImageReference("https://img.alicdn.com/old.png")])["reply"] == QUOTE
+    receive(shop, "上次订单的参考资料", images=[ImageReference("https://img.alicdn.com/old.png")])
+    assert route(shop, "对")["reply"] == QUOTE
     task, = pending(shop)
     shop.support.update_task(task["id"], 1, "closed", "已人工接手")
     assert not shop.support.query("SELECT 1 FROM ai_faq_entries WHERE source='human_handoff'")
@@ -422,7 +426,7 @@ def test_listener_sends_once_and_records_delivery_in_each_mode(shop, monkeypatch
             content=content, metadata={"message_kind": "customer_chat", "cad_item_id_from_binding": True},
         ) if quality else None
     event = inbound("event-1", "帮我看下图")
-    receive(shop, "帮我看下图", event)
+    receive(shop, "帮我看下图", event, event_id="event-1")
     assert state(shop)["state"] == "confirming"
     confirm = inbound("event-2", "对")
     if quality:
@@ -432,7 +436,7 @@ def test_listener_sends_once_and_records_delivery_in_each_mode(shop, monkeypatch
                 "UPDATE ai_conversation_sessions SET pending_question_fact_kind='quota',pending_question_generation=?",
                 (confirm.generation,),
             )
-    receive(shop, "对", confirm)
+    receive(shop, "对", confirm, event_id="event-2")
     if quality:
         receive(shop, "对", confirm)  # 真正的持久入口重放同一事件。
         assert runtime_for(shop.db).store.get_event(KEY[0], "event-2")["state"] == "succeeded"
@@ -449,8 +453,8 @@ def test_listener_sends_once_and_records_delivery_in_each_mode(shop, monkeypatch
     )
     assert [row["content"] for row in records if row["role"] in ("buyer", "user")][:2] == ["帮我看下图", "对"]
     assert [(row["content"], row["delivery_state"], row["reply_to_id"]) for row in records if row["role"] == "assistant"] == [
-        (CONFIRM, "succeeded", "event-1" if quality else None),
-        (QUOTE, "succeeded", "event-2" if quality else None),
+        (CONFIRM, "succeeded", "event-1"),
+        (QUOTE, "succeeded", "event-2"),
     ]
 
 
@@ -521,12 +525,41 @@ def test_guard_blocks_review_examples(text, violation):
     assert violation in check_reply(text, "collecting")
 
 
+@pytest.mark.parametrize("text,violations", [
+    ("这单我来接，费用一百五，周五发图", {"接单承诺", "金额", "交期承诺"}),
+    *[(f"{word}大约是 三百", {"金额"}) for word in (
+        "费用", "价格", "价钱", "收费", "报价", "要价", "收你", "算你", "只要", "一共", "总共",
+    )],
+    ("要价：￥１５０", {"金额"}),
+    *[(text, {"金额"}) for text in ("一共一百五", "总共150", "只要120.5", "算你两百")],
+    *[(word, {"接单承诺"}) for word in (
+        "我来接", "我接", "能接", "可以接", "这单我来", "给你做了", "帮你画了",
+    )],
+    *[(text, {"交期承诺"}) for text in (
+        "周天给你", "星期四下午出图", "下周一早上交", "月底前我会画好",
+        "25号晚上做好", "二十日完成", "周日一定搞定",
+    )],
+])
+def test_guard_detects_each_colloquial_commitment(text, violations):
+    from services.cad_quote_intake import check_reply
+    assert set(check_reply(text, "collecting")) == violations
+
+
 @pytest.mark.parametrize("text,stage", [
     ("5. 截止：后天晚上8点前", "confirming"),
     ("共2张：吊顶图1张、地面铺装图1张", "confirming"),
     ("可以画的，发图我看下", "collecting"),
     ("原图可以在这里发，截止时间是哪天？", "collecting"),
     ("今晚方便的话，先发图我看下。", "collecting"),
+    ("价格得看图才能报准", "collecting"),
+    ("看图后给你准确报价", "collecting"),
+    ("费用按图的复杂程度核算", "collecting"),
+    ("月底是你希望的截止时间吗？", "collecting"),
+    ("一共两张图对吧？", "collecting"),
+    ("只要一张立面图就行吗？", "collecting"),
+    ("总共12张图，我先看下", "collecting"),
+    ("我接着问下，层高多少？", "collecting"),
+    (CONFIRM, "confirming"),
 ])
 def test_guard_allows_descriptions_without_commitments(text, stage):
     from services.cad_quote_intake import check_reply
@@ -632,7 +665,10 @@ def test_default_reply_is_only_skipped_for_cad_binding(shop, inbox, listed):
     assert shop.model.call_count == int(listed)
 
 
-@pytest.mark.parametrize("message", ["[提醒不要直接转账]", "[我已拍下，待付款]", "[其他平台系统提示]"])
+@pytest.mark.parametrize("message", [
+    "[提醒不要直接转账]", "[我已拍下，待付款]", "[买家已付款]",
+    "［对方已确认收货］", "[系统已关闭订单]",
+])
 def test_inbound_bracket_event_is_silent(shop, inbox, message):
     async def run():
         await inbox.push(message)
@@ -641,6 +677,244 @@ def test_inbound_bracket_event_is_silent(shop, inbox, message):
     assert not state(shop)
     shop.model.assert_not_called()
     shop.transport.assert_not_awaited()
+
+
+@pytest.mark.parametrize("message", [
+    "[只画客厅立面图两张]", "[按照片原比例描图]", "[其他平台系统提示]", "请参考[买家已付款]",
+])
+def test_inbound_bracket_buyer_text_reaches_cad(shop, inbox, message):
+    async def run():
+        await inbox.push(message)
+        await inbox.drain()
+    asyncio.run(run())
+    assert transported_texts(shop) == ["能发张清晰平面图吗？"]
+    assert json.loads(shop.model.call_args.args[2][-1]["content"])["买家本条消息"] == message
+
+
+@pytest.mark.parametrize("mode", ["normal", "scheduled", "durable"])
+def test_changed_scope_and_yes_in_same_batch_need_new_recap(shop, inbox, monkeypatch, mode):
+    if mode == "durable":
+        monkeypatch.setenv("AI_REPLY_CONVERSATION_QUALITY_MODE", "on")
+        monkeypatch.setenv("AI_REPLY_CONVERSATION_QUALITY_ACCOUNTS", KEY[0])
+    if mode == "scheduled":
+        from services.chat_send_scheduler import SendPolicy
+        shop.live._chat_stability_policy = lambda: SendPolicy()
+    shop.model.side_effect = [
+        model_reply(CONFIRM, "confirming", PACKAGE),
+        model_reply("改画厨房，麻烦重新确认。", "confirming", {"scope": "厨房"}),
+    ]
+
+    async def run():
+        await inbox.push("画客厅")
+        await inbox.drain()
+        assert transported_texts(shop) == [CONFIRM]
+        await inbox.push("刚才说错了，改画厨房")
+        await inbox.push("对")
+        await inbox.drain()
+        assert pending(shop) == []
+        revised = CONFIRM.replace("2. 范围：客厅", "2. 范围：厨房")
+        assert transported_texts(shop) == [CONFIRM, revised]
+        assert json.loads(shop.model.call_args.args[2][-1]["content"])["买家本条消息"] == "刚才说错了，改画厨房\n对"
+        await inbox.push("对")
+        await inbox.drain()
+        assert transported_texts(shop) == [CONFIRM, revised, QUOTE]
+        task, = pending(shop)
+        assert json.loads(task["evidence"])["package"]["scope"] == "厨房"
+
+    asyncio.run(run())
+
+
+def test_normal_batch_keeps_latest_ten_prior_texts_in_order_and_truncated(shop, inbox):
+    async def run():
+        for n in range(12):
+            await inbox.push(f"{n:02d}" + "图" * 210)
+        await inbox.push("本轮最后一条")
+        await inbox.drain()
+
+    asyncio.run(run())
+    prompt = json.loads(shop.model.call_args.args[2][-1]["content"])
+    assert prompt["买家本条消息"].splitlines() == [
+        *(f"{n:02d}" + "图" * 198 for n in range(2, 12)), "本轮最后一条",
+    ]
+
+
+def test_durable_batch_uses_delivered_server_recap_and_only_scoped_buyer_text(shop, inbox, monkeypatch):
+    monkeypatch.setenv("AI_REPLY_CONVERSATION_QUALITY_MODE", "on")
+    monkeypatch.setenv("AI_REPLY_CONVERSATION_QUALITY_ACCOUNTS", KEY[0])
+    shop.model.side_effect = [model_reply(CONFIRM, "confirming", PACKAGE), model_reply("我再核对一下范围")]
+    change = "范围改成厨房"
+
+    async def run():
+        await inbox.push("画客厅")
+        await inbox.drain()
+        await inbox.push(change)
+        shop.engine.save_conversation(KEY[1], KEY[0], KEY[2], KEY[3], "assistant", CONFIRM,
+                                      delivery_state="succeeded", reply_to_id="unmarked-reply")
+        shop.engine.save_conversation(KEY[1], KEY[0], "different-buyer", KEY[3], "user", "其他买家",
+                                      source="buyer", delivery_state="received")
+        shop.engine.save_conversation(KEY[1], KEY[0], KEY[2], "different-item", "user", "其他商品",
+                                      source="buyer", delivery_state="received")
+        await inbox.push("对")
+        await inbox.drain()
+
+    asyncio.run(run())
+    assert not pending(shop)
+    assert transported_texts(shop) == [CONFIRM, "我再核对一下范围"]
+    assert json.loads(shop.model.call_args.args[2][-1]["content"])["买家本条消息"] == f"{change}\n对"
+
+
+@pytest.mark.parametrize("quality", [False, True], ids=["normal", "durable"])
+def test_new_image_with_yes_requires_model_review(shop, inbox, monkeypatch, quality):
+    if quality:
+        monkeypatch.setenv("AI_REPLY_CONVERSATION_QUALITY_MODE", "on")
+        monkeypatch.setenv("AI_REPLY_CONVERSATION_QUALITY_ACCOUNTS", KEY[0])
+    monkeypatch.setattr(shop.engine, "_prepare_image_parts", Mock(return_value=[]))
+    shop.model.side_effect = [model_reply(CONFIRM, "confirming", PACKAGE), model_reply("我再核对一下新图")]
+    new_image = "https://img.alicdn.com/new.png"
+
+    async def run():
+        await inbox.push("画客厅")
+        await inbox.drain()
+        await inbox.push("[图片]", images=(new_image,))
+        await inbox.push("对")
+        await inbox.drain()
+
+    asyncio.run(run())
+    assert not pending(shop)
+    assert transported_texts(shop) == [CONFIRM, "我再核对一下新图"]
+    assert state(shop)["images"] == [new_image]
+
+
+@pytest.mark.parametrize("quality", [False, True], ids=["normal", "durable"])
+def test_first_image_survives_model_queue_full_and_later_confirmation(shop, inbox, monkeypatch, quality):
+    if quality:
+        monkeypatch.setenv("AI_REPLY_CONVERSATION_QUALITY_MODE", "on")
+        monkeypatch.setenv("AI_REPLY_CONVERSATION_QUALITY_ACCOUNTS", KEY[0])
+    monkeypatch.setattr(shop.engine, "_prepare_image_parts", Mock(return_value=[]))
+    image = "https://img.alicdn.com/first.png"
+    shop.model.side_effect = [AITurnUnavailable("queue_full"), model_reply(CONFIRM, "confirming", PACKAGE)]
+
+    async def run():
+        await inbox.push("[图片]", images=(image,))
+        await inbox.drain()
+        assert transported_texts(shop) == []
+        assert state(shop)["images"] == [image]
+        assert state(shop)["state"] == "collecting"
+        assert state(shop)["package"]["materials"] == ""
+        assert state(shop)["fail_count"] == 0
+        await asyncio.sleep(shop.live.message_debounce_delay * 2)
+        await inbox.push("按底图画客厅")
+        await inbox.drain()
+        await inbox.push("对")
+        await inbox.drain()
+
+    asyncio.run(run())
+    assert transported_texts(shop) == [CONFIRM, QUOTE]
+    task, = pending(shop)
+    assert json.loads(task["evidence"])["images"] == [image]
+
+
+@pytest.mark.parametrize("muted", [False, True])
+def test_unsent_new_image_preserves_stage_and_package_and_blocks_stale_confirmation(shop, monkeypatch, muted):
+    monkeypatch.setattr(shop.engine, "_prepare_image_parts", Mock(return_value=[]))
+    shop.model.return_value = model_reply(CONFIRM, "confirming", PACKAGE)
+    route(shop, "画客厅")
+    before = state(shop)
+    image = "https://img.alicdn.com/new.png"
+    error = NotSent("queue_timeout")
+
+    def reject(*args, **kwargs):
+        if muted:
+            with shop.db.lock, shop.db.conn:
+                shop.db.conn.execute(
+                    "INSERT INTO orders(order_id,cookie_id,buyer_id,item_id,order_status) VALUES('paid',?,?,?,'pending_ship')",
+                    (KEY[0], KEY[2], KEY[3]),
+                )
+        raise error
+
+    shop.model.side_effect = reject
+    with pytest.raises(NotSent) as caught:
+        route(shop, "[图片]", [ImageReference(image)])
+    assert caught.value is error
+    if muted:
+        assert state(shop) == before
+    else:
+        after = state(shop)
+        assert after["images"] == [image]
+        for field in ("state", "package", "fail_count", "since", "recap"):
+            assert after[field] == before[field]
+        shop.model.side_effect = None
+        shop.model.return_value = model_reply("我再核对一下新图")
+        assert route(shop, "对")["reply"] == "我再核对一下新图"
+    assert not pending(shop)
+
+
+def test_confirming_model_question_is_replaced_by_server_recap(shop, inbox):
+    question = "能先补一张尺寸图吗？"
+    shop.model.return_value = model_reply(question, "confirming", PACKAGE)
+
+    async def run():
+        await inbox.push("画客厅")
+        await inbox.drain()
+        assert transported_texts(shop) == [CONFIRM]
+        assert state(shop)["recap"] == CONFIRM
+        assert not shop.support.query("SELECT 1 FROM ai_conversations WHERE role='assistant' AND content=?", (question,))
+        await inbox.push("可以")
+        await inbox.drain()
+
+    asyncio.run(run())
+    assert transported_texts(shop) == [CONFIRM, QUOTE]
+    assert [task["reason"] for task in pending(shop)] == ["quote_ready"]
+    shop.model.assert_called_once()
+
+
+def test_server_recap_collapses_whitespace_truncates_and_keeps_pending_deadline(shop):
+    package = {**PACKAGE, "materials": "清晰\n  平面图", "deliverables": "平面图" * 10, "deadline": "待确认"}
+    shop.model.return_value = model_reply("我复述一下", "confirming", package)
+    expected = (
+        "我复述下需求：\n1. 底图：清晰 平面图\n2. 范围：客厅\n"
+        "3. 内容：平面图平面图平面图平面图平面图平面图平面图平面图平面图平…\n"
+        "4. 格式：DWG（2018）+PDF\n5. 截止：待确认\n没问题回个“对”，我交给店主看图报价～"
+    )
+    assert route(shop, "画客厅")["reply"] == state(shop)["recap"] == expected
+
+
+def test_server_recap_deadline_line_is_buyer_requirement_not_commitment(shop):
+    shop.model.return_value = model_reply("我复述一下", "confirming", {**PACKAGE, "deadline": "周五前交图"})
+    reply = route(shop, "画客厅")["reply"]
+    assert reply == state(shop)["recap"] and "5. 截止：周五前交图" in reply
+    assert shop.model.call_count == 1
+    assert not pending(shop)
+
+
+def test_server_recap_fields_go_through_guard(shop):
+    shop.model.return_value = model_reply("我复述一下", "confirming", {**PACKAGE, "deadline": "周五，费用一百五"})
+    assert route(shop, "画客厅")["reply"] == GUARD
+    assert shop.model.call_count == 2
+    assert not state(shop)["recap"]
+    assert [task["reason"] for task in pending(shop)] == ["intake_guard"]
+
+
+def test_identical_old_delivered_recap_does_not_confirm_new_unsent_version(shop):
+    from services.cad_quote_intake import route as intake
+    shop.support.notify = shop.notify
+    shop.model.side_effect = [
+        model_reply(CONFIRM, "confirming", PACKAGE),
+        model_reply(CONFIRM, "confirming", {"annotation": "新增细节标注"}),
+        model_reply("请再确认下最新需求"),
+    ]
+
+    async def run():
+        async def turn(message, event_id):
+            return await intake(shop.support, shop.live, shop.engine, KEY[2], KEY[3], KEY[1], message, event_id=event_id)
+        assert (await turn("画客厅", "first"))["reply"] == CONFIRM
+        shop.engine.save_conversation(KEY[1], KEY[0], KEY[2], KEY[3], "assistant", CONFIRM,
+                                      delivery_state="succeeded", reply_to_id="first")
+        assert (await turn("新增细节标注", "second"))["reply"] == CONFIRM
+        assert (await turn("可以", "third"))["reply"] == "请再确认下最新需求"
+
+    asyncio.run(run())
+    assert not pending(shop)
 
 
 @pytest.mark.parametrize("mode", ["ordinary", "scheduled", "durable"])
@@ -658,6 +932,10 @@ def test_image_burst_keeps_both_attachments_but_model_only_sees_latest(shop, inb
 
     async def run():
         await inbox.push("[图片]", images=(first,))
+        if mode == "durable":
+            # 模拟持久入站跨过按墙上时间推算的防抖窗，但仍是同一需求。
+            with shop.db.conn:
+                shop.db.conn.execute("UPDATE reply_recovery_jobs SET created_at=created_at-10")
         await inbox.push("[图片]", images=(second,))
         await inbox.drain()
         await inbox.push("对")

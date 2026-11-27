@@ -258,21 +258,25 @@ def apply(root: Path):
             (rollback_dir / rel).chmod(0o600)
         (rollback_dir / "original-config").mkdir(mode=0o700)
         manifest_raw, env_raw = MANIFEST.read_bytes(), ENV_FILE.read_bytes()
+        require(sha_bytes(manifest_raw) == current["manifest_sha256"] and sha_bytes(env_raw) == current["env_sha256"],
+                "config_changed_during_prepare")
+        new_env = env_raw if env_raw.endswith(b"\n") else env_raw + b"\n"
+        new_env += f"{ENV_KEY}={manifest['env_value']}\n".encode()
+        new_manifest = re.sub(rb"^APP_A_IMAGE=.*$", b"APP_A_IMAGE=" + manifest["image"].encode(), manifest_raw, flags=re.M)
         atomic(rollback_dir / "original-config" / "manifest.env", manifest_raw, 0o600)
         atomic(rollback_dir / "original-config" / "app-a.env", env_raw, 0o600)
         atomic(rollback_dir / "rollback.sh", rollback_wrapper(rollback_dir).encode(), 0o700)
+        # 记下本次发布会写成的配置哈希：回滚只接受“原样”或“本次写过”的状态，其他一律视为漂移。
         prepared = {"status": "PASS", "recorded_utc": now(), "baseline": current, "backup": backup,
                     "rollback_dir": str(rollback_dir), "manifest_mode": MANIFEST.stat().st_mode & 0o777,
-                    "env_mode": ENV_FILE.stat().st_mode & 0o777}
+                    "env_mode": ENV_FILE.stat().st_mode & 0o777,
+                    "applied": {"manifest_sha256": sha_bytes(new_manifest), "env_sha256": sha_bytes(new_env)}}
         save(root / "PREPARED.json", prepared)
         save(rollback_dir / "PREPARED.json", prepared)
         save(rollback_dir / "ATTEMPT.json", {"status": "RECORDED", "recorded_utc": now(),
                                              "instruction": "失败时执行本目录 rollback.sh --authorize-additional-reload"})
-        new_env = env_raw if env_raw.endswith(b"\n") else env_raw + b"\n"
-        new_env += f"{ENV_KEY}={manifest['env_value']}\n".encode()
         atomic(ENV_FILE, new_env, prepared["env_mode"])
-        atomic(MANIFEST, re.sub(rb"^APP_A_IMAGE=.*$", b"APP_A_IMAGE=" + manifest["image"].encode(),
-                                manifest_raw, flags=re.M), prepared["manifest_mode"])
+        atomic(MANIFEST, new_manifest, prepared["manifest_mode"])
         compose_once(root, manifest["image"], "RELOAD.json")
     return verify(root)
 
@@ -318,11 +322,25 @@ def rollback(root: Path, authorized: bool):
     require(manifest_image(original_manifest) == manifest["base_image"], "rollback_manifest_invalid")
     require(sha_bytes(original_manifest) == prepared["baseline"]["manifest_sha256"], "rollback_manifest_hash_mismatch")
     require(sha_bytes(original_env) == prepared["baseline"]["env_sha256"], "rollback_env_hash_mismatch")
+    require(not (root / "ROLLED_BACK.json").exists(), "already_rolled_back")
+    applied = prepared["applied"]
     with LOCK.open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        current_manifest = manifest_image(MANIFEST.read_bytes())
-        # 只允许回滚本次发布写过的状态：指针是新镜像或仍是旧镜像（中途失败）
-        require(current_manifest in (manifest["image"], manifest["base_image"]), "manifest_pointer_unknown")
+        # 只接受本次发布写过的完整或中间状态；有人在此之后改过配置就停下，不覆盖。
+        manifest_now, env_now = sha_bytes(MANIFEST.read_bytes()), sha_bytes(ENV_FILE.read_bytes())
+        require(manifest_now in (prepared["baseline"]["manifest_sha256"], applied["manifest_sha256"]), "manifest_drift")
+        require(env_now in (prepared["baseline"]["env_sha256"], applied["env_sha256"]), "env_drift")
+        running = inspect(CONTAINER)
+        untouched = (manifest_now == prepared["baseline"]["manifest_sha256"]
+                     and env_now == prepared["baseline"]["env_sha256"]
+                     and running["Image"] == manifest["base_image_id"]
+                     and not any(i.startswith(ENV_KEY + "=") for i in running["Config"].get("Env") or []))
+        if untouched:
+            # 配置没写、容器也还是旧版：无需重载。
+            result = {"status": "PASS", "recorded_utc": now(), "image_id": running["Image"], "reload": False,
+                      "database_restored": False}
+            save(root / "ROLLED_BACK.json", result)
+            return result
         atomic(ENV_FILE, original_env, prepared["env_mode"])
         atomic(MANIFEST, original_manifest, prepared["manifest_mode"])
         compose_once(root, manifest["base_image"], "ROLLBACK_RELOAD.json")

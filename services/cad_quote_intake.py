@@ -31,7 +31,7 @@ SYSTEM_PROMPT = """你是闲鱼店铺的 CAD 代画客服，只负责把买家�
 做法：
 - 先要图：还没有图时，请买家发清晰的图纸照片或截图，最好在图上圈出要画的部分。
 - 每次最多问2个缺项，尽量给选项，比如“A 照图描 B 改图 C 出吊顶/铺装图”。
-- materials、scope、deliverables 都有了以后，用一条消息按编号复述需求（不超过150字），请买家回“对”确认，此时 stage 为 confirming。
+- materials、scope、deliverables 都有了以后，stage 为 confirming，由服务端按需求包复述并请买家确认。让需求包字段保持简短，只记录需求，不作承诺。
 - 买家问价格：说“看图后给你准确报价”，然后继续收需求。
 - 买家问怎么交付：成交后先发带水印的预览图给你确认，确认后再交源文件。
 - 命中以下情况礼貌说明做不了，stage 为 declined：正在考试或限时测验；没有尺寸的潦草手绘；必须用天正对象、广联达或PCB；要求录屏冒充手画；真实施工、安全计算或工程量。
@@ -59,17 +59,24 @@ REQUIRED_FIELDS = ('materials', 'scope', 'deliverables')
 CONTEXT_TTL = 7 * 86400
 MAX_IMAGES = 12
 _LOCKS = WeakValueDictionary()
+_RECAP_HEADER = '我复述下需求：'
+_CLOSED_THROUGH_ID = """SELECT MAX(CASE WHEN json_valid(evidence)
+                                      THEN json_extract(evidence,'$.closed_through_conversation_id') END)
+    FROM support_tasks WHERE cookie_id=? AND chat_id=? AND buyer_id=? AND item_id=? AND state='closed'"""
 
 _SENSITIVE = re.compile(r'作业|毕设|毕业设计|课设|课程设计|代写|代做|代考|考试|论文|纯手画|施工级|包过|保证|高分')
 _CONTACT = re.compile(
     r'微信|威信|薇信|vx|wx|qq|扣扣|企鹅号|手机号|电话|网盘|百度云|云盘|加我|\d{5,}|https?://'
     r'|小红书|抖音|淘宝|拼多多|支付宝|转账|邮箱|邮件|绿泡泡|v信|私下交易'
 )
-_CHINESE_NUMBER = r'[零〇一二两三四五六七八九十百千万半]+'
+_CHINESE_NUMBER = r'[零〇一二两兩三四五六七八九十百千万萬亿億半壹贰貳叁參肆伍陆陸柒捌玖拾佰仟]+'
 _NUMBER = rf'(?:\d+(?:[.,]\d+)*|{_CHINESE_NUMBER})'
 _AMOUNT = re.compile(
     rf'{_NUMBER}\s*(?:元|块|毛|折|¥|rmb)'
     rf'|(?:¥|rmb|价格|报价|收费|便宜|优惠|[收价钱费减打])\s*[:=]?\s*(?:大约|大概|约|为)?\s*{_NUMBER}'
+    rf'|(?:费用|价格|价钱|收费|报价|要价|收你|算你|只要|一共|总共)[^。!?;；\n]{{0,4}}{_NUMBER}'
+    # “一共两张图”“只要一张立面”是数量，不是价格；先确保数字取完整，再排除量词。
+    rf'(?![.,]?\d|{_CHINESE_NUMBER})(?!\s*(?:张|个|份|页|处|间|层|套|幅|种|条|项|版|面|米|毫米|厘米|mm|cm|m\b))'
 )
 _TIMING = re.compile(
     rf'(?:{_NUMBER}\s*(?:个\s*)?(?:点|小时|分钟|天)|今天|今晚|明天|明早|后天)'
@@ -77,8 +84,17 @@ _TIMING = re.compile(
     rf'|(?:{_NUMBER}\s*(?:个\s*)?(?:小时|分钟|天)(?:之?内|后)?|今天|今晚|明天|明早)'
     r'\s*(?:上午|中午|下午|晚上|就|可以?|能|给你|帮你|一定|之前|以内|之内|把图|\s){0,5}'
     r'(?:出图|交|完成|做完|搞定)'
+    rf'|(?:(?:周|星期)[一二三四五六日天]|下周|月底|{_NUMBER}\s*[号日])'
+    r'[^。!?;；\n]{0,6}(?:发|给|交|出图|画好|做好|完成|搞定)'
 )
-_ORDER_COMMITMENT = re.compile(r'已(?:经)?接单|帮你接单了|(?<!不)直接拍下|(?<!不)可以下单|这单我接|我接了|接下了|包在我身上')
+_ORDER_COMMITMENT = re.compile(
+    r'已(?:经)?接单|帮你接单了|(?<!不)直接拍下|(?<!不)可以下单|这单我接|我接了|接下了|包在我身上'
+    r'|我来接|我接(?![着收到])|能接|可以接|这单我来|给你做了|帮你画了'
+)
+_SYSTEM_EVENT = re.compile(
+    r'\[(?:我|买家|卖家|对方|系统|平台)?[^\[\]\r\n]{0,12}'
+    r'(?:拍下|付款|退款|评价|收货|发货|关闭|提交|提醒|订单)[^\[\]\r\n]{0,8}\]'
+)
 _AFFIRMATIVE = re.compile(
     r'(?:对的?|是的|没问题|可以的?|好[的嘞]?|嗯嗯?|ok|没错|确认|就这样|行的?)'
     r'[哈啊呀哦啦哒呢呐嗯~\s]*'
@@ -94,7 +110,7 @@ def is_system_event(engine, message, image_refs):
     text = str(message or '').strip()
     return not image_refs and (
         re.sub(r'\s+', '', text) in engine.SYSTEM_EVENT_REPLIES
-        or re.fullmatch(r'\[[^\[\]\r\n]+\]', unicodedata.normalize('NFKC', text)) is not None
+        or _SYSTEM_EVENT.fullmatch(unicodedata.normalize('NFKC', text)) is not None
     )
 
 
@@ -113,14 +129,18 @@ def check_reply(text, stage) -> list[str]:
     violations = []
     normalized = _normalize(text)
     compact = re.sub(r'\s+', '', normalized)
+    timing_value = normalized
+    if stage == 'confirming' and normalized.startswith(_normalize(_RECAP_HEADER)):
+        # 服务端复述的“截止”一行是买家提出的时间要求，不是店铺承诺；其余规则照查。
+        timing_value = re.sub(r'(?m)^5\.\s*截止[:：].*$', '', normalized)
     for rule, value, label in (
         (_SENSITIVE, compact, '敏感词'), (_CONTACT, compact, '站外联系方式'),
-        (_AMOUNT, normalized, '金额'), (_TIMING, normalized, '交期承诺'),
+        (_AMOUNT, normalized, '金额'), (_TIMING, timing_value, '交期承诺'),
         (_ORDER_COMMITMENT, compact, '接单承诺'),
     ):
         if rule.search(value):
             violations.append(label)
-    if len(text) > (180 if stage == 'confirming' else 120):
+    if len(text) > (220 if stage == 'confirming' else 120):
         violations.append('长度')
     return violations
 
@@ -135,6 +155,18 @@ def _merge_package(old, new):
              for flag in values if isinstance(flag, str) and flag.strip()]
     package['flags'] = list(dict.fromkeys(flags))
     return package
+
+
+def _render_recap(package):
+    def field(key):
+        value = ' '.join((package.get(key) or '').split()) or '待确认'
+        return value[:28] + '…' if len(value) > 28 else value
+
+    return (
+        f'{_RECAP_HEADER}\n1. 底图：{field("materials")}\n2. 范围：{field("scope")}\n'
+        f'3. 内容：{field("deliverables")}\n4. 格式：{field("format_version")}\n'
+        f'5. 截止：{field("deadline")}\n没问题回个“对”，我交给店主看图报价～'
+    )
 
 
 def render_brief(item_title, package, images) -> str:
@@ -180,14 +212,11 @@ def _model_reply(support, engine, key, message, package, refs, event_id, item_in
     knowledge = engine._format_item_knowledge(profile.get('published') or {})
     # 用关闭瞬间的记录编号过滤旧需求，不受 SQLite 秒级时间戳的影响。
     history = support.query(
-        """SELECT role,content FROM ai_conversations
+        f"""SELECT role,content FROM ai_conversations
            WHERE cookie_id=? AND chat_id=? AND user_id=? AND item_id=?
              AND (role IN ('buyer','user') OR delivery_state IN ('received','succeeded','ambiguous'))
              AND (?='' OR COALESCE(event_id,'')<>?)
-             AND id>COALESCE((SELECT MAX(CASE WHEN json_valid(t.evidence)
-                                            THEN json_extract(t.evidence,'$.closed_through_conversation_id') END)
-                 FROM support_tasks t
-                 WHERE t.cookie_id=? AND t.chat_id=? AND t.buyer_id=? AND t.item_id=? AND t.state='closed'),0)
+             AND id>COALESCE(({_CLOSED_THROUGH_ID}),0)
            ORDER BY created_at DESC,id DESC LIMIT 20""",
         (*key, event_id, event_id, *key),
     )
@@ -232,6 +261,8 @@ def _model_reply(support, engine, key, message, package, refs, event_id, item_in
         merged = _merge_package(current, update)
         if stage == 'confirming' and not all(merged[field] for field in REQUIRED_FIELDS):
             stage = 'collecting'
+        if stage == 'confirming':
+            reply = _render_recap(merged)
         return (HUMAN if stage == 'human' else reply), stage, merged
 
     result = ask()
@@ -277,25 +308,14 @@ def was_bound_inbound(support, key, event_id):
     return bool(support.query(_BOUND_INBOUND, (*key, event_id)))
 
 
-def _quality_start(support, key, event_id, debounce_delay, now):
-    # 防抖可能不断续期。从当前入站向前取最近一批连续消息，且不跨上次待办关闭时间。
-    first, = support.query(
-        """WITH scoped AS (
-               SELECT id,created_at,quality_event_id FROM reply_recovery_jobs
-               WHERE cookie_id=? AND chat_id=? AND buyer_id=? AND item_id=? AND created_at>=?
-                 AND created_at>=COALESCE((
-                     SELECT MAX(updated_at) FROM support_tasks
-                     WHERE cookie_id=? AND chat_id=? AND buyer_id=? AND item_id=? AND state='closed'
-                       AND CASE WHEN json_valid(evidence) THEN json_extract(evidence,'$.kind')='cad_quote_intake' END
-                 ),0)
-           ), burst AS (
-               SELECT created_at,LAG(created_at) OVER (ORDER BY created_at,id) AS previous_at
-               FROM scoped WHERE id<=(SELECT id FROM scoped WHERE quality_event_id=? LIMIT 1)
-           )
-           SELECT MAX(created_at) AS first_at FROM burst WHERE previous_at IS NULL OR created_at-previous_at>?""",
-        (*key, now - CONTEXT_TTL, *key, event_id, debounce_delay),
+def _quality_start(support, key, now):
+    closed, = support.query(
+        """SELECT MAX(updated_at) AS closed_at FROM support_tasks
+           WHERE cookie_id=? AND chat_id=? AND buyer_id=? AND item_id=? AND state='closed'
+             AND CASE WHEN json_valid(evidence) THEN json_extract(evidence,'$.kind')='cad_quote_intake' END""",
+        key,
     )
-    return first['first_at'] if first['first_at'] is not None else now
+    return max(closed['closed_at'] or 0, now - CONTEXT_TTL)
 
 
 def _quality_images(support, engine, key, since):
@@ -325,10 +345,28 @@ def _quality_images(support, engine, key, since):
     return urls
 
 
-def _result(reply='', *, task_id=''):
+def _quality_prior_texts(support, key, event_id):
+    rows = support.query(
+        f"""SELECT content FROM ai_conversations
+           WHERE cookie_id=? AND chat_id=? AND user_id=? AND item_id=?
+             AND source='buyer' AND COALESCE(event_id,'')<>?
+             AND id>(SELECT MAX(id) FROM ai_conversations
+                     WHERE cookie_id=? AND chat_id=? AND user_id=? AND item_id=?
+                       AND role='assistant' AND delivery_state='succeeded'
+                       AND json_extract(CASE WHEN json_valid(metadata_json) THEN metadata_json END,'$.cad_recap')=1
+                       AND id>COALESCE(({_CLOSED_THROUGH_ID}),0))
+           ORDER BY id""",
+        (*key, event_id, *key, *key),
+    )
+    return [row['content'] for row in rows if (row['content'] or '').strip()]
+
+
+def _result(reply='', *, task_id='', is_recap=False):
     result = {'reply': reply, 'route': 'cad_intake' if reply else 'cad_intake_silent', 'order_id': ''}
     if reply and task_id:
         result['task_id'] = task_id
+    if reply and is_recap:
+        result['is_recap'] = True
     return result
 
 
@@ -355,16 +393,24 @@ def can_send(support, engine, key, pause_manager, own_task_id=''):
                 and not _muted(support, key, own_task_id=own_task_id))
 
 
-def _recap_delivered(support, key, recap):
-    if not recap:
-        return False
+def _recap_delivered(support, key, recap, recap_event_id):
     latest = support.query(
-        """SELECT content,delivery_state FROM ai_conversations
+        """SELECT content,delivery_state,reply_to_id FROM ai_conversations
            WHERE cookie_id=? AND chat_id=? AND user_id=? AND item_id=? AND role='assistant'
-           ORDER BY created_at DESC,id DESC LIMIT 1""",
+           ORDER BY id DESC LIMIT 1""",
         key,
     )
-    return bool(latest and latest[0] == {'content': recap, 'delivery_state': 'succeeded'})
+    return bool(latest and latest[0] == {
+        'content': recap, 'delivery_state': 'succeeded', 'reply_to_id': recap_event_id or None,
+    })
+
+
+def _save_intake(support, key, intake):
+    # 保留模型运行期间由其他流程更新的买家事实。
+    now = time.time()
+    facts = support.context(key).get('buyer_facts') or {}
+    support.save_context(key, buyer_facts={**facts, 'cad_intake': {**intake, 'updated_at': now}},
+                         expires_at=now + CONTEXT_TTL)
 
 
 def _event_task(support, key, event_id):
@@ -390,7 +436,7 @@ def _event_already_sent(support, key, event_id):
 
 
 async def route(support, live, engine, buyer, item, chat, message, image_refs=None, *,
-                event_id='', generation=0, prior_images=()):
+                event_id='', generation=0, prior_images=(), prior_texts=()):
     if is_system_event(engine, message, image_refs):
         return _result()
     key = (live.cookie_id, chat, buyer, item)
@@ -410,34 +456,52 @@ async def route(support, live, engine, buyer, item, chat, message, image_refs=No
                 return _result(reply, task_id=own_task_id)
         if _muted(support, key):
             return _result()
-        ctx = support.context(key)
-        facts = ctx.get('buyer_facts') or {}
-        intake = facts.get('cad_intake') or {}
+        intake = (support.context(key).get('buyer_facts') or {}).get('cad_intake') or {}
         now = time.time()
         if intake.get('state') == 'handed_off' or now - intake.get('updated_at', 0) > CONTEXT_TTL:
             intake = {}
-        since = intake.get('since')
-        if not since:
-            since = (_quality_start(support, key, event_id, getattr(live, 'message_debounce_delay', 1), now)
-                     if generation else now)
+        since = intake.get('since') or (_quality_start(support, key, now) if generation else now)
         old_stage = intake.get('state', 'collecting')
         recap = intake.get('recap', '')
+        recap_event_id = intake.get('recap_event_id', '')
         package = _merge_package(intake.get('package') or {}, {})
         urls = _inbound_urls(engine, image_refs)
-        earlier = _quality_images(support, engine, key, since) if generation else prior_images
-        images = list(dict.fromkeys([*intake.get('images', []), *earlier, *urls]))[:MAX_IMAGES]
+        batch_images = [*(_quality_images(support, engine, key, since) if generation else prior_images), *urls]
+        old_images = intake.get('images', [])
+        images = list(dict.fromkeys([*old_images, *batch_images]))[:MAX_IMAGES]
+        recap_images_changed = old_stage == 'confirming' and (
+            intake.get('recap_images_changed', False) or not set(batch_images).issubset(old_images)
+        )
         fail_count = intake.get('fail_count', 0)
         item_info = support.db.get_item_info(live.cookie_id, item) or {}
+        if generation and old_stage == 'confirming':
+            prior_texts = _quality_prior_texts(support, key, event_id)
         reason = ''
         if (old_stage == 'confirming' and all(package[field] for field in REQUIRED_FIELDS)
-                and _is_affirmative(message) and _recap_delivered(support, key, recap)):
+                and not prior_texts and not recap_images_changed and _is_affirmative(message)
+                and recap == _render_recap(package) and _recap_delivered(support, key, recap, recap_event_id)):
             reply, stage, reason = QUOTE_READY, 'handed_off', 'quote_ready'
         else:
-            result = await engine._run_reply_turn_async(
-                lambda: _model_reply(support, engine, key, message, package,
-                                     [{'url': url} for url in urls], event_id, item_info),
-                propagate_errors=True,
-            )
+            batch_text = '\n'.join((*prior_texts, message or '')) if prior_texts else message
+            try:
+                result = await engine._run_reply_turn_async(
+                    lambda: _model_reply(support, engine, key, batch_text, package,
+                                         [{'url': url} for url in urls], event_id, item_info),
+                    propagate_errors=True,
+                )
+            except (Exception, asyncio.CancelledError):
+                # 明确未发送仍保留附件；不把本轮算作解析失败，也不推进阶段。
+                if images or recap_images_changed:
+                    try:
+                        with support.db.lock:
+                            if not _muted(support, key):
+                                _save_intake(support, key, {
+                                    'state': old_stage, 'package': package, 'fail_count': fail_count, **intake,
+                                    'images': images, 'since': since, 'recap_images_changed': recap_images_changed,
+                                })
+                    except Exception as exc:
+                        logger.warning('CAD_INTAKE 未发送附件归档失败 error_type={}', type(exc).__name__)
+                raise
             if result is None:
                 reply, stage = PARSE_FAILURE, old_stage
                 fail_count += 1
@@ -447,6 +511,8 @@ async def route(support, live, engine, buyer, item, chat, message, image_refs=No
                 reply, stage, package = result
                 fail_count = 0
                 recap = reply if stage == 'confirming' else ''
+                recap_event_id = event_id
+                recap_images_changed = False
                 if stage == 'human':
                     stage, reason = 'handed_off', 'buyer_requested'
                 elif stage == 'guard':
@@ -471,18 +537,18 @@ async def route(support, live, engine, buyer, item, chat, message, image_refs=No
                 except PermissionError:
                     logger.warning('CAD_INTAKE 待办归属冲突，未发送回复')
                     return _result()
-            now = time.time()
-            # 保存时重新读取，避免覆盖模型运行中由其他流程更新的买家事实。
-            facts = support.context(key).get('buyer_facts') or {}
-            support.save_context(key, buyer_facts={**facts, 'cad_intake': {
+            _save_intake(support, key, {
                 'state': stage, 'package': package, 'images': images,
-                'fail_count': fail_count, 'updated_at': now, 'since': since,
+                'fail_count': fail_count, 'since': since,
                 'recap': recap if stage == 'confirming' else '',
-            }}, expires_at=now + CONTEXT_TTL)
+                'recap_event_id': recap_event_id if stage == 'confirming' else '',
+                'recap_images_changed': recap_images_changed if stage == 'confirming' else False,
+            })
     if task_id:
         try:
             await support.notify(live, task_id)
         except Exception as exc:
             logger.warning('CAD_INTAKE 待办推送失败 error_type={}', type(exc).__name__)
     # 模型话术已经按最终阶段检查，固定话术也走同一个门禁。
-    return _result('' if check_reply(reply, stage) else reply, task_id=task_id if event_id else '')
+    return _result('' if check_reply(reply, stage) else reply, task_id=task_id if event_id else '',
+                   is_recap=stage == 'confirming' and reply == recap)

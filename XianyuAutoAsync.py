@@ -9840,6 +9840,11 @@ class XianyuLive:
             kwargs['cad_prior_images'] = buffered_images(
                 ai_reply_engine, earlier.get('cad_prior_images', ()), previous.get('image_refs', ()),
             )
+            previous_text = (previous.get('send_message') or '').strip()
+            texts = earlier.get('cad_prior_texts', ())
+            if previous_text:
+                texts = (*texts, previous_text[:200])
+            kwargs['cad_prior_texts'] = texts[-10:]
         return kwargs
 
     async def _schedule_debounced_reply(self, chat_id: str, message_data: dict, websocket,
@@ -10062,7 +10067,7 @@ class XianyuLive:
                                          send_user_id: str, send_message: str, item_id: str,
                                          chat_id: str, msg_time: str, image_refs=None,
                                          order_id: str = None, quality_event=None, *,
-                                         cad_inbound=False, cad_event_id='', cad_prior_images=()):
+                                         cad_inbound=False, cad_event_id='', cad_prior_images=(), cad_prior_texts=()):
         """
         处理聊天消息的回复逻辑（从handle_message中提取出来的核心回复逻辑）
 
@@ -10160,7 +10165,7 @@ class XianyuLive:
                     support_result = await cad_quote_intake.route(
                         support, self, ai_reply_engine, send_user_id, item_id, chat_id, send_message,
                         image_refs, event_id=intake_event_id, generation=quality_generation,
-                        prior_images=cad_prior_images,
+                        prior_images=cad_prior_images, prior_texts=cad_prior_texts,
                     )
                 except AITurnUnavailable as exc:
                     raise NotSent(f'ai_generation_{exc.reason}') from exc
@@ -10231,11 +10236,14 @@ class XianyuLive:
                     if not quality_active:
                         ai_reply_engine.save_conversation(chat_id,self.cookie_id,send_user_id,item_id,'buyer',send_message,
                             order_id=support_result.get('order_id'),source='buyer',delivery_state='received')
+                    history_metadata = quality_history_metadata if quality_active else None
+                    if cad_active and support_result.get('is_recap') and content == support_result['reply']:
+                        history_metadata = {**(history_metadata or {}), 'cad_recap': True}
                     record = ai_reply_engine._save_conversation_record(chat_id,self.cookie_id,
                         send_user_id if quality_active or cad_active else self.myid,item_id,
                         'assistant',content,order_id=support_result.get('order_id'),source='system',delivery_state='pending',
-                        reply_to_id=(intake_event_id if cad_active and cad_event_id else active_quality_event_id) or None,
-                        metadata=quality_history_metadata if quality_active else None)
+                        reply_to_id=(intake_event_id if cad_active else active_quality_event_id) or None,
+                        metadata=history_metadata)
                     if cad_active:
                         if not record:
                             raise NotSent('cad_delivery_record_unavailable')
