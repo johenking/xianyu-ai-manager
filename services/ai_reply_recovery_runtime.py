@@ -383,7 +383,7 @@ class ReplyRecoveryRuntime:
 
 
 async def send_durable_message(live: Any, turn: ReplyTurn, websocket: Any, body: list,
-                               *, policy: Any = None, respect_pause: bool = True) -> Any:
+                               *, policy: Any = None, respect_pause: bool = True, before_send=None) -> Any:
     """一次分段的发送前事务与回执；队列拒绝不会留下提交标记。"""
     runtime, job = turn.runtime, turn.job
     index = turn.segment_index
@@ -397,6 +397,8 @@ async def send_durable_message(live: Any, turn: ReplyTurn, websocket: Any, body:
     async def transport():
         from XianyuAutoAsync import CustomerMessageOutcomeUnknown
         await runtime.validate_send(turn, websocket)
+        if before_send is not None:
+            before_send()
         segment = await asyncio.to_thread(runtime.store.fence_segment, job['id'], job['lease_token'], index)
         if not segment:
             raise CustomerMessageOutcomeUnknown('recovery_segment_not_sendable')
@@ -430,6 +432,14 @@ async def send_durable_message(live: Any, turn: ReplyTurn, websocket: Any, body:
             )
             raise CustomerMessageOutcomeUnknown(f'recovery_legacy_marker_{marker_state}')
 
+        if before_send is not None:
+            try:
+                before_send()
+            except NotSent as exc:
+                # 已占用提交标记，但还没调用传输；明确终止，不按未知结果重试。
+                await asyncio.to_thread(runtime.store.record_ack, job['id'], segment['id'], segment['fence_token'],
+                                        outcome='rejected', reason=exc.reason)
+                raise
         turn.segment_index += 1
         try:
             response = await live._request_lwp_response(

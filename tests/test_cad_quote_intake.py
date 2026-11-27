@@ -20,7 +20,7 @@ from support_api import install as install_support_api
 from support_handoff import SupportService
 from utils.xianyu_message import ImageReference
 
-KEY = ("cad-shop", "chat", "buyer", "cad-item")
+KEY = ("cad-shop", "10001", "20001", "cad-item")
 PACKAGE = {
     "materials": "清晰平面图", "scope": "客厅", "deliverables": "一张平面图",
     "format_version": "DWG（2018）+PDF", "deadline": "周五下午",
@@ -86,16 +86,22 @@ def state(shop):
 def route(shop, message, images=(), key=KEY):
     from services.cad_quote_intake import route as intake
     shop.support.notify = shop.notify
-    return asyncio.run(intake(shop.support, shop.live, shop.engine, key[2], key[3], key[1], message, images))
+    result = asyncio.run(intake(shop.support, shop.live, shop.engine, key[2], key[3], key[1], message, images))
+    # 旧单元用例绕过发送层，模拟已成功送达的复述；未送达用例直接调用 intake。
+    if result["reply"] and result["reply"] == state(shop).get("recap"):
+        shop.engine.save_conversation(key[1], key[0], key[2], key[3], "assistant", result["reply"],
+                                      delivery_state="succeeded")
+    return result
 
 
 def pending(shop):
     return shop.support.query("SELECT * FROM support_tasks WHERE state<>'closed' ORDER BY created_at")
 
 
-def receive(shop, message, event=None):
+def receive(shop, message, event=None, *, cad_inbound=True):
     return asyncio.run(shop.live._process_chat_message_reply(
         {}, shop.live.ws, "买家", KEY[2], message, KEY[3], KEY[1], "现在", quality_event=event,
+        cad_inbound=cad_inbound,
     ))
 
 
@@ -108,7 +114,7 @@ def test_off_scope_uses_existing_support_route(shop, monkeypatch, setting, ai_en
     shop.db.save_ai_reply_settings(KEY[0], {"ai_enabled": ai_enabled})
     existing = AsyncMock(return_value={"reply": "现有客服回复", "route": "existing", "order_id": ""})
     monkeypatch.setattr(SupportService, "route", existing)
-    receive(shop, "问个问题")
+    receive(shop, "问个问题", cad_inbound=False)
     existing.assert_awaited_once()
     shop.transport.assert_awaited_once()
     assert not state(shop)
@@ -413,7 +419,7 @@ def test_listener_sends_once_and_records_delivery_in_each_mode(shop, monkeypatch
     def inbound(event_id, content):
         return AIConversationStateService(shop.db).record_inbound(
             cookie_id=KEY[0], chat_id=KEY[1], buyer_id=KEY[2], item_id=KEY[3], event_id=event_id,
-            content=content, metadata={"message_kind": "customer_chat"},
+            content=content, metadata={"message_kind": "customer_chat", "cad_item_id_from_binding": True},
         ) if quality else None
     event = inbound("event-1", "帮我看下图")
     receive(shop, "帮我看下图", event)
@@ -454,7 +460,8 @@ def test_newer_quality_message_prevents_stale_model_from_opening_task(shop, monk
     session = AIConversationStateService(shop.db)
     def record(eid, content):
         return session.record_inbound(cookie_id=KEY[0], chat_id=KEY[1], buyer_id=KEY[2], item_id=KEY[3],
-                                      event_id=eid, content=content, metadata={"message_kind": "customer_chat"})
+                                      event_id=eid, content=content,
+                                      metadata={"message_kind": "customer_chat", "cad_item_id_from_binding": True})
     first = record("older", "找人工")
     def model(*args, **kwargs):
         record("newer", "先不用了")
@@ -490,3 +497,369 @@ def test_unexpected_vision_transport_failure_counts_as_parse_failure(shop, monke
     assert route(shop, "看图", [ImageReference("https://img.alicdn.com/test.png")])["reply"] == FAILURE
     assert state(shop)["fail_count"] == 1
     shop.model.assert_not_called()
+
+
+@pytest.mark.parametrize("text,violation", [
+    ("这张我收五十，标注另算", "金额"),
+    ("优惠三十", "金额"),
+    ("打八五折", "金额"),
+    ("二毛", "金额"),
+    *[(f"去{word}发我原图", "站外联系方式") for word in (
+        "小红书", "抖音", "淘宝", "拼多多", "支付宝", "转账", "邮箱", "邮件", "绿泡泡", "v信", "私下交易",
+    )],
+    ("今晚八点前发你 DWG", "交期承诺"),
+    ("后天之前我就直接交给你", "交期承诺"),
+    ("8点给你", "交期承诺"),
+    ("2小时后画好", "交期承诺"),
+    ("这单我接了", "接单承诺"),
+    ("我接了", "接单承诺"),
+    ("接下了", "接单承诺"),
+    ("包在我身上", "接单承诺"),
+])
+def test_guard_blocks_review_examples(text, violation):
+    from services.cad_quote_intake import check_reply
+    assert violation in check_reply(text, "collecting")
+
+
+@pytest.mark.parametrize("text,stage", [
+    ("5. 截止：后天晚上8点前", "confirming"),
+    ("共2张：吊顶图1张、地面铺装图1张", "confirming"),
+    ("可以画的，发图我看下", "collecting"),
+    ("原图可以在这里发，截止时间是哪天？", "collecting"),
+    ("今晚方便的话，先发图我看下。", "collecting"),
+])
+def test_guard_allows_descriptions_without_commitments(text, stage):
+    from services.cad_quote_intake import check_reply
+    assert check_reply(text, stage) == []
+
+
+@pytest.fixture
+def inbox(shop, monkeypatch):
+    """真实消息入口、防抖及会话记录；只替换外部模型和传输。"""
+    live = shop.live
+    monkeypatch.setattr("cookie_manager.manager", None)
+    monkeypatch.setattr(SupportService, "notify", shop.notify)
+    live.order_status_handler = None
+    live._safe_str = str
+    live.processed_message_ids = {}
+    live.processed_message_ids_lock = asyncio.Lock()
+    live.processed_message_ids_max_size = 100
+    live.message_expire_time = 3600
+    live.message_debounce_tasks = {}
+    live.message_debounce_lock = asyncio.Lock()
+    live.message_debounce_delay = 0.05
+    tasks = []
+    sequence = 0
+
+    def track(coro):
+        task = asyncio.create_task(coro)
+        tasks.append(task)
+        return task
+
+    live._create_tracked_task = track
+
+    async def push(text, *, binding=KEY[3], guessed=None, images=(), event_id=None):
+        nonlocal sequence
+        sequence += 1
+        content = ({"contentType": 2, "image": {"pics": [{"url": url} for url in images]}} if images
+                   else {"contentType": 1, "text": {"text": text}})
+        detail = {"senderNick": "买家", "senderUserId": KEY[2], "reminderContent": text}
+        if binding:
+            detail["reminderUrl"] = f"fleamarket://message_chat?itemId={binding}"
+        detail["bizTag"] = json.dumps({"messageId": event_id or f"cad-event-{sequence}"})
+        message = {"1": {"2": f"{KEY[1]}@goofish", "5": int(time.time() * 1000) + sequence, "10": detail,
+                         "6": {"3": {"5": json.dumps(content, ensure_ascii=False)}}}}
+        if guessed:
+            message["3"] = {"extension": {"itemId": guessed}}
+        frame = {"body": {"syncPushPackage": {"data": [
+            {"data": base64.b64encode(json.dumps(message, ensure_ascii=False).encode()).decode()},
+        ]}}}
+        await live.handle_message(frame, live.ws, acknowledge=False)
+
+    async def drain():
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        for result in results:
+            if isinstance(result, BaseException) and not isinstance(result, asyncio.CancelledError):
+                raise result
+
+    return SimpleNamespace(push=push, drain=drain)
+
+
+def transported_texts(shop):
+    return [json.loads(base64.b64decode(call.kwargs["body"][0]["content"]["custom"]["data"]))["text"]["text"]
+            for call in shop.transport.await_args_list]
+
+
+@pytest.mark.parametrize("quality", [False, True], ids=["normal", "durable"])
+def test_guessed_item_uses_existing_flow(shop, inbox, monkeypatch, quality):
+    if quality:
+        monkeypatch.setenv("AI_REPLY_CONVERSATION_QUALITY_MODE", "on")
+        monkeypatch.setenv("AI_REPLY_CONVERSATION_QUALITY_ACCOUNTS", KEY[0])
+    previous = AsyncMock(return_value={"reply": "原客服答复", "route": "legacy", "order_id": ""})
+    monkeypatch.setattr(SupportService, "route", previous)
+    async def run():
+        await inbox.push("帮我看看", binding=None, guessed=KEY[3])
+        await inbox.drain()
+    asyncio.run(run())
+    assert transported_texts(shop) == ["原客服答复"]
+    shop.model.assert_not_called()
+    assert not state(shop)
+
+
+def test_platform_binding_to_item_owned_by_another_account_stays_in_existing_flow(shop, inbox, monkeypatch):
+    shop.live.cookie_id = "own-other"
+    shop.db.save_ai_reply_settings("own-other", {"ai_enabled": True})
+    previous = AsyncMock(return_value={"reply": "原客服答复", "route": "legacy", "order_id": ""})
+    monkeypatch.setattr(SupportService, "route", previous)
+    async def run():
+        await inbox.push("帮我看看")
+        await inbox.drain()
+    asyncio.run(run())
+    assert transported_texts(shop) == ["原客服答复"]
+    shop.model.assert_not_called()
+
+
+@pytest.mark.parametrize("listed", [True, False], ids=["cad", "default"])
+def test_default_reply_is_only_skipped_for_cad_binding(shop, inbox, listed):
+    import hashlib
+    shop.live._UNIFIED_EVENT_REPLY_ACCOUNT_HASHES = {hashlib.sha256(KEY[0].encode()).hexdigest()}
+    shop.db.save_default_reply(KEY[0], True, "账号默认答复")
+    async def run():
+        await inbox.push("帮我看看", binding=KEY[3] if listed else "not-listed")
+        await inbox.drain()
+    asyncio.run(run())
+    assert transported_texts(shop) == (["能发张清晰平面图吗？"] if listed else ["账号默认答复"])
+    assert shop.model.call_count == int(listed)
+
+
+@pytest.mark.parametrize("message", ["[提醒不要直接转账]", "[我已拍下，待付款]", "[其他平台系统提示]"])
+def test_inbound_bracket_event_is_silent(shop, inbox, message):
+    async def run():
+        await inbox.push(message)
+        await inbox.drain()
+    asyncio.run(run())
+    assert not state(shop)
+    shop.model.assert_not_called()
+    shop.transport.assert_not_awaited()
+
+
+@pytest.mark.parametrize("mode", ["ordinary", "scheduled", "durable"])
+def test_image_burst_keeps_both_attachments_but_model_only_sees_latest(shop, inbox, monkeypatch, mode):
+    from services.chat_send_scheduler import SendPolicy
+    if mode == "durable":
+        monkeypatch.setenv("AI_REPLY_CONVERSATION_QUALITY_MODE", "on")
+        monkeypatch.setenv("AI_REPLY_CONVERSATION_QUALITY_ACCOUNTS", KEY[0])
+    if mode == "scheduled":
+        shop.live._chat_stability_policy = lambda: SendPolicy()
+    prepare = Mock(return_value=[])
+    monkeypatch.setattr(shop.engine, "_prepare_image_parts", prepare)
+    shop.model.return_value = model_reply(CONFIRM, "confirming", PACKAGE)
+    first, second = "https://img.alicdn.com/first.png", "https://img.alicdn.com/second.png"
+
+    async def run():
+        await inbox.push("[图片]", images=(first,))
+        await inbox.push("[图片]", images=(second,))
+        await inbox.drain()
+        await inbox.push("对")
+        await inbox.drain()
+
+    asyncio.run(run())
+    assert transported_texts(shop) == [CONFIRM, QUOTE]
+    task, = pending(shop)
+    evidence = json.loads(task["evidence"])
+    assert evidence["images"] == [first, second]
+    assert f"附图（2 张）：\n{first}\n{second}\n" in evidence["brief"]
+    assert prepare.call_count == 1
+    assert [ref["url"] for ref in prepare.call_args.args[1]] == [second]
+
+
+@pytest.mark.parametrize("scheduled", [False, True], ids=["direct", "scheduler"])
+@pytest.mark.parametrize("blocked", ["pause", "ai_off", "paid", "pending_task"])
+def test_cad_rechecks_gates_before_actual_send(shop, inbox, monkeypatch, scheduled, blocked):
+    from services.chat_send_scheduler import SendPolicy
+    paused = False
+    monkeypatch.setattr(listener.pause_manager, "is_chat_paused", lambda *_: paused)
+
+    def block():
+        nonlocal paused
+        if blocked == "pause":
+            paused = True
+        elif blocked == "ai_off":
+            shop.db.save_ai_reply_settings(KEY[0], {"ai_enabled": False})
+        elif blocked == "paid":
+            with shop.db.conn:
+                shop.db.conn.execute(
+                    "INSERT INTO orders(order_id,cookie_id,buyer_id,item_id,order_status) VALUES('paid',?,?,?,'pending_ship')",
+                    (KEY[0], KEY[2], KEY[3]),
+                )
+        else:
+            shop.support.create(*KEY, "", "buyer_requested", "店主接手", {})
+
+    if scheduled:
+        shop.live._chat_stability_policy = lambda: SendPolicy()
+        schedule = shop.live._run_chat_stability_send
+
+        async def after_enqueue(**kwargs):
+            # 在调度器完成常规验证后、真正调用发送闭包前模拟变化。
+            send = kwargs["send_callable"]
+            async def at_send():
+                block()
+                return await send()
+            return await schedule(**{**kwargs, "send_callable": at_send})
+
+        shop.live._run_chat_stability_send = after_enqueue
+    else:
+        # 生成和 assistant 草稿均已完成；尚未碰到传输层。
+        save = shop.engine._save_conversation_record
+        def after_draft(*args, **kwargs):
+            draft = save(*args, **kwargs)
+            if args[4] == "assistant":
+                block()
+            return draft
+        monkeypatch.setattr(shop.engine, "_save_conversation_record", after_draft)
+
+    async def run():
+        await inbox.push("帮我看看")
+        await inbox.drain()
+    asyncio.run(run())
+    shop.model.assert_called_once()
+    shop.transport.assert_not_awaited()
+    assert not shop.support.query("SELECT 1 FROM ai_conversations WHERE role='assistant' AND delivery_state='succeeded'")
+
+
+@pytest.mark.parametrize("last_state,last_text,confirmed", [
+    ("failed", CONFIRM, False), ("ambiguous", CONFIRM, False),
+    ("succeeded", "这是另一条回复", False), ("succeeded", CONFIRM, True),
+])
+def test_accepts_confirmation_only_after_latest_matching_recap_was_delivered(shop, last_state, last_text, confirmed):
+    from services.cad_quote_intake import route as intake
+    shop.model.side_effect = [model_reply(CONFIRM, "confirming", PACKAGE), model_reply("我再核对下范围")]
+    shop.support.notify = shop.notify
+    async def run():
+        reply = await intake(shop.support, shop.live, shop.engine, KEY[2], KEY[3], KEY[1], "画客厅")
+        assert reply["reply"] == CONFIRM
+        recap = state(shop).get("recap")
+        shop.engine.save_conversation(KEY[1], KEY[0], KEY[2], KEY[3], "assistant", CONFIRM, delivery_state="succeeded")
+        shop.engine.save_conversation(KEY[1], KEY[0], KEY[2], KEY[3], "assistant", last_text, delivery_state=last_state)
+        result = await intake(shop.support, shop.live, shop.engine, KEY[2], KEY[3], KEY[1], "对")
+        assert result["reply"] == (QUOTE if confirmed else "我再核对下范围")
+        assert recap == CONFIRM
+    asyncio.run(run())
+    assert len(pending(shop)) == int(confirmed)
+
+
+@pytest.mark.parametrize("delivery", ["failed", "ambiguous", "succeeded"])
+@pytest.mark.parametrize("path", ["quote_ready", "buyer_requested", "intake_guard"])
+def test_same_event_handoff_replays_only_when_known_unsent(shop, delivery, path):
+    from services.cad_quote_intake import route as intake
+    shop.support.notify = shop.notify
+
+    async def run():
+        async def turn(text, event_id=""):
+            return await intake(shop.support, shop.live, shop.engine, KEY[2], KEY[3], KEY[1], text, event_id=event_id)
+        if path == "quote_ready":
+            shop.model.return_value = model_reply(CONFIRM, "confirming", PACKAGE)
+            await turn("画客厅")
+            shop.engine.save_conversation(KEY[1], KEY[0], KEY[2], KEY[3], "assistant", CONFIRM,
+                                          delivery_state="succeeded")
+            message, expected = "对", QUOTE
+        elif path == "buyer_requested":
+            shop.model.return_value = model_reply("", "human", PACKAGE)
+            message, expected = "找人工", HUMAN
+        else:
+            shop.model.return_value = "不是 JSON"
+            await turn("有没空")
+            message, expected = "还在吗", FAILURE
+        first = await turn(message, "one-event")
+        assert first["reply"] == expected
+        shop.engine.save_conversation(KEY[1], KEY[0], KEY[2], KEY[3], "assistant", expected,
+                                      delivery_state=delivery, reply_to_id="one-event")
+        replay = await turn(message, "one-event")
+        assert replay["reply"] == (expected if delivery == "failed" else "")
+    asyncio.run(run())
+    task, = pending(shop)
+    assert task["reason"] == path
+    assert json.loads(task["evidence"])["event_id"] == "one-event"
+    shop.notify.assert_awaited_once()
+
+
+def test_durable_new_request_keeps_new_burst_but_not_previous_request_images(shop, inbox, monkeypatch):
+    monkeypatch.setenv("AI_REPLY_CONVERSATION_QUALITY_MODE", "on")
+    monkeypatch.setenv("AI_REPLY_CONVERSATION_QUALITY_ACCOUNTS", KEY[0])
+    monkeypatch.setattr(shop.engine, "_prepare_image_parts", Mock(return_value=[]))
+    old, first, second = (f"https://img.alicdn.com/{name}.png" for name in ("old", "new-1", "new-2"))
+    shop.model.return_value = model_reply("", "human", PACKAGE)
+
+    async def run():
+        await inbox.push("[图片]", images=(old,))
+        await inbox.drain()
+        task, = pending(shop)
+        assert json.loads(task["evidence"])["images"] == [old]
+        previous_since = state(shop)["since"]
+        closed = shop.support.update_task(task["id"], 1, "closed", "已人工接手")
+        await inbox.push("[图片]", images=(first,))
+        await inbox.push("[图片]", images=(second,))
+        await inbox.drain()
+        new, = pending(shop)
+        assert new["id"] != task["id"]
+        assert previous_since < closed["updated_at"] <= state(shop)["since"]
+        assert json.loads(new["evidence"])["images"] == [first, second]
+
+    asyncio.run(run())
+
+
+def test_durable_known_unsent_handoff_recovers_without_second_task(shop, inbox, monkeypatch):
+    from services.chat_send_scheduler import SendPolicy
+    monkeypatch.setenv("AI_REPLY_CONVERSATION_QUALITY_MODE", "on")
+    monkeypatch.setenv("AI_REPLY_CONVERSATION_QUALITY_ACCOUNTS", KEY[0])
+    shop.live._chat_stability_policy = lambda: SendPolicy()
+    shop.model.return_value = model_reply("", "human", PACKAGE)
+    schedule = shop.live._run_chat_stability_send
+    shop.live._run_chat_stability_send = AsyncMock(side_effect=NotSent("connection_changed"))
+    runtime = runtime_for(shop.db)
+
+    async def run():
+        await inbox.push("找人工", event_id="retry-me")
+        await inbox.drain()
+        job = runtime.store.get_event(KEY[0], "retry-me")
+        assert job["state"] == "waiting"
+        task, = pending(shop)
+        shop.transport.assert_not_awaited()
+        with shop.db.conn:
+            shop.db.conn.execute("UPDATE reply_recovery_jobs SET next_attempt_at=0 WHERE id=?", (job["id"],))
+        shop.live._run_chat_stability_send = schedule
+        await runtime.execute(shop.live, runtime.store.get_job(job["id"]))
+        assert runtime.store.get_job(job["id"])["state"] == "succeeded"
+        assert pending(shop) == [task]
+
+    asyncio.run(run())
+    assert transported_texts(shop) == [HUMAN]
+    shop.notify.assert_awaited_once()
+    shop.model.assert_called_once()
+
+
+def test_normal_send_records_uncertainty_before_transport_starts(shop, inbox):
+    shop.model.return_value = model_reply("", "human", PACKAGE)
+
+    state_at_transport = []
+
+    async def at_transport(*args, **kwargs):
+        state_at_transport.extend(shop.support.query(
+            "SELECT delivery_state FROM ai_conversations WHERE role='assistant' AND reply_to_id='normal-unknown'"
+        ))
+        return {"headers": {"mid": "outbound"}}  # 无明确回执，保持结果不明。
+
+    # 监听器会捕获传输层异常；在外面断言进入发送闭包时的记录。
+    checked = AsyncMock(side_effect=at_transport)
+    shop.live._request_lwp_response = checked
+
+    async def run():
+        await inbox.push("找人工", event_id="normal-unknown")
+        await inbox.drain()
+
+    asyncio.run(run())
+    checked.assert_awaited_once()
+    assert state_at_transport == [{"delivery_state": "ambiguous"}]
+    assert shop.support.query(
+        "SELECT delivery_state FROM ai_conversations WHERE role='assistant' AND reply_to_id='normal-unknown'"
+    ) == [{"delivery_state": "ambiguous"}]

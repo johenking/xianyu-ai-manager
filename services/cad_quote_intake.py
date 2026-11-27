@@ -61,27 +61,41 @@ MAX_IMAGES = 12
 _LOCKS = WeakValueDictionary()
 
 _SENSITIVE = re.compile(r'作业|毕设|毕业设计|课设|课程设计|代写|代做|代考|考试|论文|纯手画|施工级|包过|保证|高分')
-_CONTACT = re.compile(r'微信|威信|薇信|vx|wx|qq|扣扣|企鹅号|手机号|电话|网盘|百度云|云盘|加我|\d{5,}|https?://')
+_CONTACT = re.compile(
+    r'微信|威信|薇信|vx|wx|qq|扣扣|企鹅号|手机号|电话|网盘|百度云|云盘|加我|\d{5,}|https?://'
+    r'|小红书|抖音|淘宝|拼多多|支付宝|转账|邮箱|邮件|绿泡泡|v信|私下交易'
+)
 _CHINESE_NUMBER = r'[零〇一二两三四五六七八九十百千万半]+'
 _NUMBER = rf'(?:\d+(?:[.,]\d+)*|{_CHINESE_NUMBER})'
 _AMOUNT = re.compile(
-    rf'{_NUMBER}\s*(?:元|块|¥|rmb)|(?:¥|rmb|价格|报价|收费)\s*[:=]?\s*(?:大约|大概|约|为)?\s*{_NUMBER}'
+    rf'{_NUMBER}\s*(?:元|块|毛|折|¥|rmb)'
+    rf'|(?:¥|rmb|价格|报价|收费|便宜|优惠|[收价钱费减打])\s*[:=]?\s*(?:大约|大概|约|为)?\s*{_NUMBER}'
 )
 _TIMING = re.compile(
-    rf'(?:{_NUMBER}\s*(?:个\s*)?(?:小时|分钟|天)(?:之?内|后)?|今天|今晚|明天|明早)'
+    rf'(?:{_NUMBER}\s*(?:个\s*)?(?:点|小时|分钟|天)|今天|今晚|明天|明早|后天)'
+    r'[^。!?;；\n]{0,6}(?:发(?:给)?你|给你|交给你|交付|出图|画好|做好|完成|搞定|交图|做完)'
+    rf'|(?:{_NUMBER}\s*(?:个\s*)?(?:小时|分钟|天)(?:之?内|后)?|今天|今晚|明天|明早)'
     r'\s*(?:上午|中午|下午|晚上|就|可以?|能|给你|帮你|一定|之前|以内|之内|把图|\s){0,5}'
     r'(?:出图|交|完成|做完|搞定)'
 )
-_ORDER_COMMITMENT = re.compile(r'已(?:经)?接单|帮你接单了|(?<!不)直接拍下|(?<!不)可以下单')
+_ORDER_COMMITMENT = re.compile(r'已(?:经)?接单|帮你接单了|(?<!不)直接拍下|(?<!不)可以下单|这单我接|我接了|接下了|包在我身上')
 _AFFIRMATIVE = re.compile(
     r'(?:对的?|是的|没问题|可以的?|好[的嘞]?|嗯嗯?|ok|没错|确认|就这样|行的?)'
     r'[哈啊呀哦啦哒呢呐嗯~\s]*'
 )
 
 
-def enabled(engine, cookie_id, item_id):
+def enabled(database, engine, cookie_id, item_id):
     items = {value.strip() for value in os.getenv('AI_REPLY_QUOTE_INTAKE_ITEMS', '').split(',') if value.strip()}
-    return item_id in items and engine.is_ai_enabled(cookie_id)
+    return item_id in items and engine.is_ai_enabled(cookie_id) and database.get_item_info(cookie_id, item_id) is not None
+
+
+def is_system_event(engine, message, image_refs):
+    text = str(message or '').strip()
+    return not image_refs and (
+        re.sub(r'\s+', '', text) in engine.SYSTEM_EVENT_REPLIES
+        or re.fullmatch(r'\[[^\[\]\r\n]+\]', unicodedata.normalize('NFKC', text)) is not None
+    )
 
 
 def _normalize(text):
@@ -239,7 +253,8 @@ def _model_reply(support, engine, key, message, package, refs, event_id, item_in
 def _inbound_urls(engine, image_refs):
     urls = []
     for ref in image_refs or ():
-        value = ref.get('url') if isinstance(ref, dict) else getattr(ref, 'url', None)
+        value = (ref if isinstance(ref, str) else ref.get('url') if isinstance(ref, dict)
+                 else getattr(ref, 'url', None))
         if isinstance(value, str):
             value = value.strip()
             if value not in urls and not re.search(r'\s', value) and engine._is_allowed_inbound_image_url(value):
@@ -247,40 +262,175 @@ def _inbound_urls(engine, image_refs):
     return urls
 
 
-def _result(reply=''):
-    return {'reply': reply, 'route': 'cad_intake' if reply else 'cad_intake_silent', 'order_id': ''}
+def buffered_images(engine, prior_images, prior_refs):
+    return _inbound_urls(engine, [*prior_images, *prior_refs])[:MAX_IMAGES]
 
 
-def _muted(support, key):
+_BOUND_INBOUND = """SELECT 1 FROM ai_conversations c
+    WHERE c.cookie_id=? AND c.chat_id=? AND c.user_id=? AND c.item_id=? AND c.event_id=?
+      AND c.source='buyer' AND c.role IN ('buyer','user')
+      AND json_extract(CASE WHEN json_valid(c.metadata_json) THEN c.metadata_json END,
+                       '$.cad_item_id_from_binding')=1"""
+
+
+def was_bound_inbound(support, key, event_id):
+    return bool(support.query(_BOUND_INBOUND, (*key, event_id)))
+
+
+def _quality_start(support, key, event_id, debounce_delay, now):
+    # 防抖可能不断续期。从当前入站向前取最近一批连续消息，且不跨上次待办关闭时间。
+    first, = support.query(
+        """WITH scoped AS (
+               SELECT id,created_at,quality_event_id FROM reply_recovery_jobs
+               WHERE cookie_id=? AND chat_id=? AND buyer_id=? AND item_id=? AND created_at>=?
+                 AND created_at>=COALESCE((
+                     SELECT MAX(updated_at) FROM support_tasks
+                     WHERE cookie_id=? AND chat_id=? AND buyer_id=? AND item_id=? AND state='closed'
+                       AND CASE WHEN json_valid(evidence) THEN json_extract(evidence,'$.kind')='cad_quote_intake' END
+                 ),0)
+           ), burst AS (
+               SELECT created_at,LAG(created_at) OVER (ORDER BY created_at,id) AS previous_at
+               FROM scoped WHERE id<=(SELECT id FROM scoped WHERE quality_event_id=? LIMIT 1)
+           )
+           SELECT MAX(created_at) AS first_at FROM burst WHERE previous_at IS NULL OR created_at-previous_at>?""",
+        (*key, now - CONTEXT_TTL, *key, event_id, debounce_delay),
+    )
+    return first['first_at'] if first['first_at'] is not None else now
+
+
+def _quality_images(support, engine, key, since):
+    rows = support.query(
+        """SELECT image_refs_json FROM reply_recovery_jobs j
+           WHERE cookie_id=? AND chat_id=? AND buyer_id=? AND item_id=? AND created_at>=?
+             AND image_refs_json<>'[]' AND EXISTS (
+                 SELECT 1 FROM ai_conversations c
+                 WHERE c.cookie_id=j.cookie_id AND c.chat_id=j.chat_id AND c.user_id=j.buyer_id
+                   AND c.item_id=j.item_id AND c.event_id=j.quality_event_id AND c.source='buyer'
+                   AND json_extract(CASE WHEN json_valid(c.metadata_json) THEN c.metadata_json END,
+                                    '$.cad_item_id_from_binding')=1
+             )
+           ORDER BY created_at,id""",
+        (*key, since),
+    )
+    urls = []
+    for row in rows:
+        try:
+            refs = json.loads(row['image_refs_json'])
+        except (ValueError, TypeError):
+            continue
+        if isinstance(refs, list):
+            urls = buffered_images(engine, urls, refs)
+            if len(urls) >= MAX_IMAGES:
+                break
+    return urls
+
+
+def _result(reply='', *, task_id=''):
+    result = {'reply': reply, 'route': 'cad_intake' if reply else 'cad_intake_silent', 'order_id': ''}
+    if reply and task_id:
+        result['task_id'] = task_id
+    return result
+
+
+def _muted(support, key, *, own_task_id=''):
     cookie, chat, buyer, item = key
-    return support.active(cookie, chat, buyer, item) or support.query(
+    active = support.active(cookie, chat, buyer, item)
+    if own_task_id:
+        # 只允许本事件新建/恢复的交接话术；店主认领或关闭后也静默。
+        if not active or active['id'] != own_task_id or active['state'] != 'pending':
+            return True
+    elif active:
+        return True
+    return bool(support.query(
         """SELECT 1 FROM orders WHERE cookie_id=? AND buyer_id=? AND item_id=?
            AND order_status NOT IN ('processing','cancelled') LIMIT 1""",
         (cookie, buyer, item),
+    ))
+
+
+def can_send(support, engine, key, pause_manager, own_task_id=''):
+    with support.db.lock:
+        return (not pause_manager.is_chat_paused(key[1], key[0])
+                and enabled(support.db, engine, key[0], key[3])
+                and not _muted(support, key, own_task_id=own_task_id))
+
+
+def _recap_delivered(support, key, recap):
+    if not recap:
+        return False
+    latest = support.query(
+        """SELECT content,delivery_state FROM ai_conversations
+           WHERE cookie_id=? AND chat_id=? AND user_id=? AND item_id=? AND role='assistant'
+           ORDER BY created_at DESC,id DESC LIMIT 1""",
+        key,
     )
+    return bool(latest and latest[0] == {'content': recap, 'delivery_state': 'succeeded'})
 
 
-async def route(support, live, engine, buyer, item, chat, message, image_refs=None, *, event_id='', generation=0):
+def _event_task(support, key, event_id):
+    rows = support.query(
+        """SELECT id,evidence FROM support_tasks
+           WHERE cookie_id=? AND chat_id=? AND buyer_id=? AND item_id=?
+             AND CASE WHEN json_valid(evidence)
+                      THEN json_extract(evidence,'$.kind')='cad_quote_intake'
+                       AND json_extract(evidence,'$.event_id')=? END
+           ORDER BY created_at DESC LIMIT 1""",
+        (*key, event_id),
+    )
+    return rows[0] if rows else None
+
+
+def _event_already_sent(support, key, event_id):
+    return bool(support.query(
+        """SELECT 1 FROM ai_conversations
+           WHERE cookie_id=? AND chat_id=? AND user_id=? AND item_id=? AND role='assistant'
+             AND reply_to_id=? AND delivery_state IN ('succeeded','ambiguous') LIMIT 1""",
+        (*key, event_id),
+    ))
+
+
+async def route(support, live, engine, buyer, item, chat, message, image_refs=None, *,
+                event_id='', generation=0, prior_images=()):
+    if is_system_event(engine, message, image_refs):
+        return _result()
     key = (live.cookie_id, chat, buyer, item)
     # 普通模式也可能在模型未返回时收到下一条消息；同作用域串行合并需求。
     lock = _LOCKS.setdefault(key, asyncio.Lock())
     task_id = None
     async with lock:
+        if event_id:
+            if _event_already_sent(support, key, event_id):
+                return _result()
+            event_task = _event_task(support, key, event_id)
+            if event_task:
+                own_task_id = event_task['id']
+                reply = json.loads(event_task['evidence']).get('handoff_reply', '')
+                if _muted(support, key, own_task_id=own_task_id) or check_reply(reply, 'handed_off'):
+                    return _result()
+                return _result(reply, task_id=own_task_id)
         if _muted(support, key):
             return _result()
         ctx = support.context(key)
         facts = ctx.get('buyer_facts') or {}
         intake = facts.get('cad_intake') or {}
-        if intake.get('state') == 'handed_off' or time.time() - intake.get('updated_at', 0) > CONTEXT_TTL:
+        now = time.time()
+        if intake.get('state') == 'handed_off' or now - intake.get('updated_at', 0) > CONTEXT_TTL:
             intake = {}
+        since = intake.get('since')
+        if not since:
+            since = (_quality_start(support, key, event_id, getattr(live, 'message_debounce_delay', 1), now)
+                     if generation else now)
         old_stage = intake.get('state', 'collecting')
+        recap = intake.get('recap', '')
         package = _merge_package(intake.get('package') or {}, {})
         urls = _inbound_urls(engine, image_refs)
-        images = list(dict.fromkeys([*intake.get('images', []), *urls]))[:MAX_IMAGES]
+        earlier = _quality_images(support, engine, key, since) if generation else prior_images
+        images = list(dict.fromkeys([*intake.get('images', []), *earlier, *urls]))[:MAX_IMAGES]
         fail_count = intake.get('fail_count', 0)
         item_info = support.db.get_item_info(live.cookie_id, item) or {}
         reason = ''
-        if old_stage == 'confirming' and all(package[field] for field in REQUIRED_FIELDS) and _is_affirmative(message):
+        if (old_stage == 'confirming' and all(package[field] for field in REQUIRED_FIELDS)
+                and _is_affirmative(message) and _recap_delivered(support, key, recap)):
             reply, stage, reason = QUOTE_READY, 'handed_off', 'quote_ready'
         else:
             result = await engine._run_reply_turn_async(
@@ -296,6 +446,7 @@ async def route(support, live, engine, buyer, item, chat, message, image_refs=No
             else:
                 reply, stage, package = result
                 fail_count = 0
+                recap = reply if stage == 'confirming' else ''
                 if stage == 'human':
                     stage, reason = 'handed_off', 'buyer_requested'
                 elif stage == 'guard':
@@ -303,7 +454,7 @@ async def route(support, live, engine, buyer, item, chat, message, image_refs=No
 
         with support.db.lock:
             # 模型运行期间可能已经付款、新建待办或收到更新的入站事件。
-            if _muted(support, key) or (event_id and not AIConversationStateService(support.db).is_current(
+            if _muted(support, key) or (generation and not AIConversationStateService(support.db).is_current(
                 cookie_id=live.cookie_id, chat_id=chat, buyer_id=buyer, item_id=item,
                 event_id=event_id, generation=generation,
             )):
@@ -313,6 +464,8 @@ async def route(support, live, engine, buyer, item, chat, message, image_refs=No
                 question = ' '.join((package['buyer_summary'] or package['scope'] or 'CAD 需求待人工核实').split())
                 evidence = {'kind': 'cad_quote_intake', 'package': package, 'images': images,
                             'brief': render_brief(title, package, images)}
+                if event_id:
+                    evidence.update(event_id=event_id, handoff_reply=reply)
                 try:
                     task_id = support.create(*key, '', reason, question, evidence)
                 except PermissionError:
@@ -323,7 +476,8 @@ async def route(support, live, engine, buyer, item, chat, message, image_refs=No
             facts = support.context(key).get('buyer_facts') or {}
             support.save_context(key, buyer_facts={**facts, 'cad_intake': {
                 'state': stage, 'package': package, 'images': images,
-                'fail_count': fail_count, 'updated_at': now,
+                'fail_count': fail_count, 'updated_at': now, 'since': since,
+                'recap': recap if stage == 'confirming' else '',
             }}, expires_at=now + CONTEXT_TTL)
     if task_id:
         try:
@@ -331,4 +485,4 @@ async def route(support, live, engine, buyer, item, chat, message, image_refs=No
         except Exception as exc:
             logger.warning('CAD_INTAKE 待办推送失败 error_type={}', type(exc).__name__)
     # 模型话术已经按最终阶段检查，固定话术也走同一个门禁。
-    return _result('' if check_reply(reply, stage) else reply)
+    return _result('' if check_reply(reply, stage) else reply, task_id=task_id if event_id else '')

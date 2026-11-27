@@ -9,7 +9,7 @@ stamp=$(date -u +%Y%m%dT%H%M%SZ)
 rid="cad-quote-intake-$stamp"
 root="$out_parent/$rid"
 mkdir -p "$root/candidate"
-changed=(XianyuAutoAsync.py ai_reply_engine.py support_api.py support_handoff.py)
+changed=(XianyuAutoAsync.py ai_reply_engine.py support_api.py support_handoff.py services/ai_reply_recovery_runtime.py)
 added=(services/cad_quote_intake.py static/quote-tasks.html)
 for f in $changed $added; do
   mkdir -p "$root/candidate/${f:h}"

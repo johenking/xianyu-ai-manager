@@ -9,7 +9,7 @@ import base64
 import os
 import random
 from enum import Enum
-from urllib.parse import quote, urlparse, urlunparse
+from urllib.parse import parse_qs, quote, urlparse, urlunparse
 from loguru import logger
 import websockets
 from utils.xianyu_utils import (
@@ -8636,6 +8636,7 @@ class XianyuLive:
         item_id="",
         quality_event_id="",
         quality_generation=0,
+        before_send=None,
     ):
         text = self._sanitize_customer_reply(text)
         text = {
@@ -8682,9 +8683,12 @@ class XianyuLive:
             return await send_durable_message(
                 self, recovery_context, ws, body, policy=stability_policy,
                 respect_pause=bool(respect_pause),
+                **({"before_send": before_send} if before_send is not None else {}),
             )
         if stability_policy is not None:
             async def send_with_ack():
+                if before_send is not None:
+                    before_send()
                 if quality_event_id:
                     marker_state = await self._mark_quality_send_started_ambiguous(
                         chat_id=cid,
@@ -8698,6 +8702,8 @@ class XianyuLive:
                         from services.chat_send_scheduler import NotSent
 
                         raise NotSent(f"durable_send_marker_{marker_state}")
+                    if before_send is not None:
+                        before_send()
                 return await self._request_lwp_response(
                     ws,
                     "/r/MessageSend/sendByReceiverScope",
@@ -8722,6 +8728,8 @@ class XianyuLive:
                 )
             return response
 
+        if before_send is not None:
+            before_send()
         if wait_for_response:
             return await self._request_lwp_response(
                 ws,
@@ -9820,11 +9828,25 @@ class XianyuLive:
 
         return None
 
+    def _cad_debounce_kwargs(self, previous, buyer, item, event_id, quality_event):
+        from ai_reply_engine import ai_reply_engine
+        from services.cad_quote_intake import buffered_images
+
+        kwargs = {'cad_inbound': True, 'cad_event_id': event_id}
+        earlier = previous.get('cad_kwargs') or {}
+        if (getattr(quality_event, 'mode', '') != 'on' and earlier.get('cad_inbound')
+                and getattr(previous.get('quality_event'), 'mode', '') != 'on'
+                and previous.get('send_user_id') == buyer and previous.get('item_id') == item):
+            kwargs['cad_prior_images'] = buffered_images(
+                ai_reply_engine, earlier.get('cad_prior_images', ()), previous.get('image_refs', ()),
+            )
+        return kwargs
+
     async def _schedule_debounced_reply(self, chat_id: str, message_data: dict, websocket,
                                        send_user_name: str, send_user_id: str, send_message: str,
                                        item_id: str, msg_time: str, image_refs=None,
                                        order_id: str = None, quality_event=None,
-                                       decoded_message: dict = None):
+                                       decoded_message: dict = None, *, cad_event_id=''):
         """
         调度防抖回复：如果用户连续发送消息，等待用户停止发送后再回复最后一条消息
 
@@ -9842,12 +9864,13 @@ class XianyuLive:
             return await self._schedule_debounced_reply_legacy(
                 chat_id, message_data, websocket, send_user_name, send_user_id,
                 send_message, item_id, msg_time, image_refs, order_id, quality_event,
+                **({'cad_event_id': cad_event_id, 'decoded_message': decoded_message} if cad_event_id else {}),
             )
 
         dedup_message = decoded_message if isinstance(decoded_message, dict) else message_data
 
         # 提取消息ID并检查是否已处理
-        message_id = self._dedup_message_id(chat_id, send_message, dedup_message)
+        message_id = cad_event_id or self._dedup_message_id(chat_id, send_message, dedup_message)
 
         async with self.processed_message_ids_lock:
             current_time = time.time()
@@ -9906,9 +9929,9 @@ class XianyuLive:
                     logger.info(f"【{self.cookie_id}】消息ID去重字典过大，已清理 {remove_count} 个最旧记录")
 
         async with self.message_debounce_lock:
+            old_info = self.message_debounce_tasks.get(chat_id) or {}
             # 如果该chat_id已有防抖任务，取消它
             if chat_id in self.message_debounce_tasks:
-                old_info = self.message_debounce_tasks[chat_id]
                 old_task = old_info.get('task')
                 if old_task and not old_task.done():
                     old_task.cancel()
@@ -9935,6 +9958,10 @@ class XianyuLive:
                 'timer': current_timer,
                 'message_id': message_id,
             }
+            if cad_event_id:
+                self.message_debounce_tasks[chat_id]['last_message']['cad_kwargs'] = self._cad_debounce_kwargs(
+                    old_info.get('last_message') or {}, send_user_id, item_id, cad_event_id, quality_event,
+                )
 
             # 创建新的防抖任务
             async def debounce_task():
@@ -9979,6 +10006,7 @@ class XianyuLive:
                         last_msg.get('image_refs'),
                         last_msg.get('order_id'),
                         last_msg.get('quality_event'),
+                        **last_msg.get('cad_kwargs', {}),
                     )
                     await self._mark_message_completed(message_id)
 
@@ -10033,7 +10061,8 @@ class XianyuLive:
     async def _process_chat_message_reply(self, message_data: dict, websocket, send_user_name: str,
                                          send_user_id: str, send_message: str, item_id: str,
                                          chat_id: str, msg_time: str, image_refs=None,
-                                         order_id: str = None, quality_event=None):
+                                         order_id: str = None, quality_event=None, *,
+                                         cad_inbound=False, cad_event_id='', cad_prior_images=()):
         """
         处理聊天消息的回复逻辑（从handle_message中提取出来的核心回复逻辑）
 
@@ -10104,6 +10133,7 @@ class XianyuLive:
             from ai_reply_engine import ai_reply_engine
             from services import cad_quote_intake
             support = SupportService(db_manager)
+            cad_key = (self.cookie_id, chat_id, send_user_id, item_id)
 
             # 检查该chat_id是否处于暂停状态
             if pause_manager.is_chat_paused(chat_id, self.cookie_id):
@@ -10113,14 +10143,24 @@ class XianyuLive:
                 logger.info(f"[{msg_time}] 【{self.cookie_id}】【系统】自动回复已暂停，剩余时间: {remaining_minutes}分{remaining_seconds}秒")
                 return
 
-            cad_active = cad_quote_intake.enabled(ai_reply_engine, self.cookie_id, item_id)
+            # 持久任务重入时只有入站记录，重新读取原始平台绑定标记，不从正文猜测。
+            if quality_active:
+                cad_inbound = cad_quote_intake.was_bound_inbound(support, cad_key, active_quality_event_id)
+            cad_active = cad_inbound and cad_quote_intake.enabled(db_manager, ai_reply_engine, self.cookie_id, item_id)
+            if cad_inbound and not cad_active:
+                return
+            intake_event_id = active_quality_event_id or cad_event_id
+            if cad_active and not intake_event_id:
+                # 兼容内部直接调用；真实入站会携带稳定的事件 ID。
+                intake_event_id = generate_uuid()
             if cad_active:
                 from services.ai_turn_budget import AITurnUnavailable
                 from services.chat_send_scheduler import NotSent
                 try:
                     support_result = await cad_quote_intake.route(
                         support, self, ai_reply_engine, send_user_id, item_id, chat_id, send_message,
-                        image_refs, event_id=active_quality_event_id, generation=quality_generation,
+                        image_refs, event_id=intake_event_id, generation=quality_generation,
+                        prior_images=cad_prior_images,
                     )
                 except AITurnUnavailable as exc:
                     raise NotSent(f'ai_generation_{exc.reason}') from exc
@@ -10148,6 +10188,20 @@ class XianyuLive:
                 content = support_result.get('reply')
                 if content:
                     content = self._sanitize_customer_reply(content)
+                    send_kwargs = {}
+                    if cad_active:
+                        from services.chat_send_scheduler import NotSent
+
+                        def check_cad_send():
+                            if not cad_quote_intake.can_send(
+                                support, ai_reply_engine, cad_key, pause_manager, support_result.get('task_id', ''),
+                            ):
+                                raise NotSent('cad_intake_blocked')
+
+                        try:
+                            check_cad_send()
+                        except NotSent:
+                            return
                     selected_support_order = str(support_result.get('order_id') or '').strip()
                     if quality_active:
                         current = await asyncio.to_thread(
@@ -10180,8 +10234,21 @@ class XianyuLive:
                     record = ai_reply_engine._save_conversation_record(chat_id,self.cookie_id,
                         send_user_id if quality_active or cad_active else self.myid,item_id,
                         'assistant',content,order_id=support_result.get('order_id'),source='system',delivery_state='pending',
-                        reply_to_id=active_quality_event_id or None,
+                        reply_to_id=(intake_event_id if cad_active and cad_event_id else active_quality_event_id) or None,
                         metadata=quality_history_metadata if quality_active else None)
+                    if cad_active:
+                        if not record:
+                            raise NotSent('cad_delivery_record_unavailable')
+
+                        def before_cad_send():
+                            check_cad_send()
+                            # 普通模式没有持久发送围栏，发送前先记为结果不明，避免进程中断后重发。
+                            if not quality_active and not ai_reply_engine.mark_conversation_delivery(
+                                chat_id, self.cookie_id, item_id, 'ambiguous', record_id=record['id'],
+                            ):
+                                raise NotSent('cad_delivery_record_unavailable')
+
+                        send_kwargs['before_send'] = before_cad_send
                     outcome = 'ambiguous'
                     support_not_sent_exc = None
                     stability_policy = self._chat_stability_policy()
@@ -10213,12 +10280,15 @@ class XianyuLive:
                             item_id=item_id,
                             quality_event_id=active_quality_event_id,
                             quality_generation=quality_generation,
+                            **send_kwargs,
                         )
                         if isinstance(ack, dict):
                             outcome = self._customer_send_status(ack)
                     except Exception as exc:
                         not_sent_reason = self._chat_not_sent_reason(exc)
-                        if stability_policy is not None and not_sent_reason:
+                        if cad_active and not_sent_reason in ('cad_intake_blocked', 'chat_paused', 'account_or_ai_disabled'):
+                            outcome = 'failed'
+                        elif (stability_policy is not None or cad_active) and not_sent_reason:
                             outcome = 'failed'
                             support_not_sent_exc = exc
                             logger.warning(
@@ -11028,7 +11098,21 @@ class XianyuLive:
             except Exception as e:
                 logger.error(f"【{self.cookie_id}】提取订单ID失败: {self._safe_str(e)}")
 
-            unified_event = await self._reply_account_event(message, websocket, order_id)
+            from ai_reply_engine import ai_reply_engine
+            from services import cad_quote_intake
+            bound_item_id = ''
+            url_info = early_message_10.get("reminderUrl") if isinstance(early_message_10, dict) else None
+            if isinstance(url_info, str):
+                try:
+                    item_ids = parse_qs(urlparse(url_info).query, keep_blank_values=True).get('itemId', [])
+                    if len(item_ids) == 1:
+                        bound_item_id = item_ids[0]
+                except ValueError:
+                    pass
+            cad_inbound = bool(bound_item_id and cad_quote_intake.enabled(
+                db_manager, ai_reply_engine, self.cookie_id, bound_item_id,
+            ))
+            unified_event = False if cad_inbound else await self._reply_account_event(message, websocket, order_id)
 
             # 安全地获取用户ID
             user_id = None
@@ -11051,9 +11135,9 @@ class XianyuLive:
 
 
             # 安全地提取商品ID
-            item_id = None
+            item_id = bound_item_id if cad_inbound else None
             try:
-                if "1" in message and isinstance(message["1"], dict) and "10" in message["1"] and isinstance(message["1"]["10"], dict):
+                if not item_id and "1" in message and isinstance(message["1"], dict) and "10" in message["1"] and isinstance(message["1"]["10"], dict):
                     url_info = message["1"]["10"].get("reminderUrl", "")
                     if isinstance(url_info, str) and "itemId=" in url_info:
                         item_id = url_info.split("itemId=")[1].split("&")[0]
@@ -11328,13 +11412,22 @@ class XianyuLive:
 
             if unified_event:
                 return
+            if cad_inbound and cad_quote_intake.is_system_event(ai_reply_engine, send_message, image_refs):
+                return
 
             quality_event = None
+            # 普通与持久模式共享真实入站身份，合成 ID 不保留买家原文。
+            cad_event_id = ''
+            if cad_inbound:
+                cad_event_id = str(self._extract_message_id(message) or '').strip()
+                if not cad_event_id:
+                    material = json.dumps([self.cookie_id, chat_id, send_user_id, item_id, message],
+                                          ensure_ascii=False, sort_keys=True)
+                    cad_event_id = 'cad:' + hashlib.sha256(material.encode('utf-8')).hexdigest()[:32]
             if conversation_quality_mode(self.cookie_id) == 'on':
                 try:
-                    from ai_reply_engine import ai_reply_engine
                     if ai_reply_engine.is_ai_enabled(self.cookie_id):
-                        platform_event_id = str(self._extract_message_id(message) or '').strip()
+                        platform_event_id = cad_event_id or str(self._extract_message_id(message) or '').strip()
                         if not platform_event_id:
                             event_material = '|'.join((
                                 str(self.cookie_id or ''), str(chat_id or ''),
@@ -11355,7 +11448,9 @@ class XianyuLive:
                             order_id=order_id,
                             image_refs=image_refs,
                             observed_at=(create_time / 1000 if create_time > 0 else time.time()),
-                            metadata={'message_kind': 'customer_chat'},
+                            metadata={'message_kind': 'customer_chat', **(
+                                {'cad_item_id_from_binding': True} if cad_inbound else {}
+                            )},
                         )
                         if quality_event.duplicate and conversation_quality_mode(self.cookie_id) == 'on':
                             if self._chat_stability_policy() is None:
@@ -11408,8 +11503,10 @@ class XianyuLive:
                 order_id=order_id,
                 quality_event=quality_event,
             )
-            # decoded payload 只进入显式灰度路径；off 连内部调用形状也保持旧合同。
-            if self._chat_stability_policy() is not None:
+            # CAD 和显式稳定性灰度才使用解码后的消息；名单外保留旧调用。
+            if cad_event_id:
+                debounce_kwargs["cad_event_id"] = cad_event_id
+            if cad_event_id or self._chat_stability_policy() is not None:
                 debounce_kwargs["decoded_message"] = message
             await self._schedule_debounced_reply(**debounce_kwargs)
 
@@ -12355,10 +12452,12 @@ class XianyuLive:
         self, chat_id: str, message_data: dict, websocket,
         send_user_name: str, send_user_id: str, send_message: str,
         item_id: str, msg_time: str, image_refs=None,
-        order_id: str = None, quality_event=None,
+        order_id: str = None, quality_event=None, *, cad_event_id='', decoded_message=None,
     ):
         """Original debounce/dedup behavior for accounts outside the stability gate."""
-        message_id = self._dedup_message_id(chat_id, send_message, message_data)
+        message_id = cad_event_id or self._dedup_message_id(chat_id, send_message, message_data)
+        if cad_event_id and isinstance(decoded_message, dict):
+            message_data = decoded_message
 
         async with self.processed_message_ids_lock:
             current_time = time.time()
@@ -12401,8 +12500,9 @@ class XianyuLive:
                     logger.info(f"【{self.cookie_id}】消息ID去重字典过大，已清理 {remove_count} 个最旧记录")
 
         async with self.message_debounce_lock:
+            old_info = self.message_debounce_tasks.get(chat_id) or {}
             if chat_id in self.message_debounce_tasks:
-                old_task = self.message_debounce_tasks[chat_id].get('task')
+                old_task = old_info.get('task')
                 if old_task and not old_task.done():
                     old_task.cancel()
                     logger.warning(f"【{self.cookie_id}】取消旧防抖任务")
@@ -12423,6 +12523,10 @@ class XianyuLive:
                 },
                 'timer': current_timer,
             }
+            if cad_event_id:
+                self.message_debounce_tasks[chat_id]['last_message']['cad_kwargs'] = self._cad_debounce_kwargs(
+                    old_info.get('last_message') or {}, send_user_id, item_id, cad_event_id, quality_event,
+                )
 
             async def debounce_task():
                 saved_timer = current_timer
@@ -12448,6 +12552,7 @@ class XianyuLive:
                         last_msg['send_message'], last_msg['item_id'], chat_id,
                         last_msg['msg_time'], last_msg.get('image_refs'),
                         last_msg.get('order_id'), last_msg.get('quality_event'),
+                        **last_msg.get('cad_kwargs', {}),
                     )
                     await self._mark_message_completed(message_id)
                 except asyncio.CancelledError:
