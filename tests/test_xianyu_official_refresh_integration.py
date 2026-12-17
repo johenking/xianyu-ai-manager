@@ -9,6 +9,9 @@ from loguru import logger
 from account_session_refresh import active_refresh_registry
 from cookie_manager import CookieManager
 from XianyuAutoAsync import XianyuLive
+# 提前导入：该模块在导入时用 XianyuOfficialLoginService 建单例，若首次导入发生在
+# 下面 patch 掉官方登录服务的上下文里，会把假类绑进单例，导致与用例无关的报错。
+import utils.xianyu_l3_memory  # noqa: F401
 from utils.xianyu_official_login import OfficialLoginResult
 from utils.xianyu_session_probe import (
     PROBE_EXPIRED,
@@ -56,6 +59,11 @@ class FakeRefreshDatabase:
         del cookie_id
         return dict(self.details)
 
+    def get_account_proxy_config(self, cookie_id):
+        # 未配置账号代理：生产语义为返回 None、按直连处理
+        del cookie_id
+        return None
+
     def mark_cookie_expired(self, cookie_id):
         del cookie_id
         self.expired_calls += 1
@@ -85,6 +93,10 @@ class FakeRefreshDatabase:
 
 class FakeOfficialRefreshService:
     calls = []
+
+    def __init__(self, *, proxy=None, **_kwargs):
+        # 生产按账号代理构造官方登录服务；未配代理时 proxy=None（直连）
+        self.proxy = proxy
 
     def refresh_session(self, **kwargs):
         self.calls.append(kwargs)
@@ -410,7 +422,10 @@ class XianyuOfficialRefreshIntegrationTests(unittest.IsolatedAsyncioTestCase):
             token = await live.refresh_token()
 
         self.assertIsNone(token)
-        probe.assert_awaited_once_with(live.cookies_str, live.browser_user_agent)
+        # 未配置账号代理时按直连探测（proxy=None）
+        probe.assert_awaited_once_with(
+            live.cookies_str, live.browser_user_agent, proxy=None
+        )
         self.assertEqual(database.status["state"], "manual_reauth_required")
         self.assertFalse(getattr(live, "pending_verification_url", ""))
         self.assertEqual(FakeOfficialRefreshService.calls, [])
@@ -491,7 +506,7 @@ class XianyuOfficialRefreshIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(probe.await_count, 1)
         self.assertEqual(
             probe.await_args.kwargs,
-            {"device_id": "listener-device-9988"},
+            {"proxy": None, "device_id": "listener-device-9988"},
         )
 
     async def test_transient_message_token_probe_failure_is_retryable_and_does_not_require_human_action(self):
@@ -772,6 +787,7 @@ class XianyuOfficialRefreshIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
         manager = object.__new__(CookieManager)
         manager.task_status = {}
+        manager.live_instances = {}
 
         with patch("XianyuAutoAsync.XianyuLive", FakeLive):
             await manager._run_xianyu(
@@ -784,6 +800,8 @@ class XianyuOfficialRefreshIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 },
             )
 
+        # 任务结束后运行中实例登记必须被清理，避免手动续签拿到已退出的实例
+        self.assertEqual(manager.live_instances, {})
         self.assertEqual(
             created,
             [(

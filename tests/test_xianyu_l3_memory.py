@@ -122,6 +122,21 @@ class _FakeContext:
         self.closed = True
 
 
+class _QuickEntryVerifiableContext(_FakeContext):
+    """支持建档就地验证：清掉会话 Cookie 后登录框弹出，且「快速进入」可点。"""
+
+    def __init__(self, page, cookies, *, quick_entry_frame):
+        super().__init__(page, cookies)
+        self.quick_entry_frame = quick_entry_frame
+        self.cleared_names = []
+
+    def clear_cookies(self, *, name=None, **_kwargs):
+        self.cleared_names.append(name)
+        # 会话 Cookie 被删 → 页面视为过期，登录框出现
+        for page in self.pages:
+            page.iframe = _FakeIframe(self.quick_entry_frame)
+
+
 class _FakeChromium:
     def __init__(
         self,
@@ -217,13 +232,20 @@ class L3MemoryServiceTests(unittest.TestCase):
 
     def test_seed_profile_from_cookies_writes_nonempty_profile(self):
         page = _FakePage()
-        context = _FakeContext(page, FRESH_COOKIES)
+        quick_entry_frame = _FakeFrame(clickable=True)
+        context = _QuickEntryVerifiableContext(
+            page, FRESH_COOKIES, quick_entry_frame=quick_entry_frame
+        )
         service = self._service(context)
 
         result = service.seed_profile_from_cookies("9988", FRESH_COOKIES, settle_seconds=0)
 
         self.assertTrue(result.succeeded)
         self.assertTrue(result.has_l3_memory)
+        # 只有建档时实测点到「快速进入」才算记忆可用（不虚标）
+        self.assertIs(result.quick_entry_verified, True)
+        self.assertTrue(quick_entry_frame.clicked)
+        self.assertIn("cookie2", context.cleared_names)
         profile = self.root / "user_9988"
         self.assertTrue(profile.is_dir())
         self.assertTrue(any(profile.iterdir()))

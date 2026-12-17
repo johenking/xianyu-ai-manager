@@ -738,9 +738,20 @@ def test_mark_fulfilled_already_shipped_without_platform_call(
         "order_status": "shipped",
         "system_shipped": 0,
     }
-    invite_bridge.db_manager.get_cookie = lambda _cookie_id: pytest.fail(
-        "already shipped order read platform credentials"
-    )
+    # 本地「已发」只是缓存：先回查平台真实状态（93ab83a 之后的行为），
+    # 平台确认已推进才算成功，且绝不再调用发货接口。
+    invite_bridge.db_manager.get_cookie = lambda _cookie_id: "fixture-cookie"
+    rechecks = []
+
+    async def fake_platform_status(cookie_id, order_id, cookies):
+        rechecks.append((cookie_id, order_id))
+        return {"success": True, "status": "shipped"}
+
+    async def unexpected_ship(**_kwargs):
+        pytest.fail("platform-shipped order was shipped again")
+
+    monkeypatch.setattr(invite_bridge, "_fetch_platform_order_status", fake_platform_status)
+    monkeypatch.setattr(invite_bridge, "_execute_platform_ship", unexpected_ship)
     payload = {
         "operationKey": "fulfillment-mark-already-shipped",
         "orderId": "order-1",
@@ -761,6 +772,52 @@ def test_mark_fulfilled_already_shipped_without_platform_call(
     assert response.json()["state"] == "succeeded"
     assert response.json()["platformStatus"] == "shipped"
     assert response.json()["attempts"] == 1
+    assert rechecks == [("account-1", "order-1")]
+
+
+def test_mark_fulfilled_locally_shipped_fails_closed_when_platform_recheck_fails(
+    monkeypatch, bridge_database
+):
+    monkeypatch.setenv("XIANYU_INVITE_BRIDGE_ENABLED", "true")
+    monkeypatch.setenv("XIANYU_INVITE_BRIDGE_SECRET", "bridge-test-secret")
+    invite_bridge.db_manager.enabled_items.add(("account-1", "item-1"))
+    invite_bridge._seen_nonces.clear()
+    invite_bridge.db_manager.get_order_by_id = lambda _order_id: {
+        "order_id": "order-1",
+        "cookie_id": "account-1",
+        "item_id": "item-1",
+        "buyer_id": "buyer-1",
+        "order_status": "shipped",
+        "system_shipped": 1,
+    }
+    invite_bridge.db_manager.get_cookie = lambda _cookie_id: "fixture-cookie"
+
+    async def failed_platform_status(_cookie_id, _order_id, _cookies):
+        return {"success": False, "error": "query failed"}
+
+    async def unexpected_ship(**_kwargs):
+        pytest.fail("unknown platform status must not trigger a blind shipment")
+
+    monkeypatch.setattr(invite_bridge, "_fetch_platform_order_status", failed_platform_status)
+    monkeypatch.setattr(invite_bridge, "_execute_platform_ship", unexpected_ship)
+    payload = {
+        "operationKey": "fulfillment-mark-recheck-failed",
+        "orderId": "order-1",
+        "cookieId": "account-1",
+        "itemId": "item-1",
+        "requestId": "request-1",
+    }
+    app = FastAPI()
+    app.include_router(invite_bridge.invite_bridge_router)
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/internal/invite/mark-fulfilled",
+            json=payload,
+            headers=invite_bridge._signature_headers(payload, "bridge-test-secret"),
+        )
+
+    assert response.json()["state"] == "needs_review"
 
 
 def test_mark_fulfilled_uses_status_only_once(monkeypatch, bridge_database):
@@ -1636,11 +1693,19 @@ def test_mark_fulfilled_uses_free_shipping_for_bargain(monkeypatch, bridge_datab
         staticmethod(lambda _cookie_id: live),
     )
 
-    class _UnexpectedSecureConfirm:
-        def __init__(self, *_args):
-            raise AssertionError("bargain order used normal status_only confirmation")
+    # 免拼只是成团，成团后订单仍待发货；必须再调用一次真发货才算履约（93ab83a）。
+    events = []
+    live.free_shipping_calls = events
 
-    monkeypatch.setattr(secure_confirm_decrypted, "SecureConfirm", _UnexpectedSecureConfirm)
+    class _SecureConfirm:
+        def __init__(self, *_args):
+            pass
+
+        async def auto_confirm(self, order_id, item_id):
+            events.append(("confirm", order_id, item_id))
+            return {"success": True}
+
+    monkeypatch.setattr(secure_confirm_decrypted, "SecureConfirm", _SecureConfirm)
     payload = {
         "operationKey": "fulfillment-bargain-1",
         "orderId": "order-bargain",
@@ -1660,8 +1725,12 @@ def test_mark_fulfilled_uses_free_shipping_for_bargain(monkeypatch, bridge_datab
 
     assert response.status_code == 200
     assert response.json()["state"] == "succeeded"
-    assert response.json()["deliveryMode"] == "free_shipping"
-    assert live.free_shipping_calls == [("order-bargain", "item-1", "buyer-1")]
+    assert response.json()["deliveryMode"] == "free_shipping_then_status_only"
+    # 顺序必须是先免拼成团、再真发货
+    assert events == [
+        ("order-bargain", "item-1", "buyer-1"),
+        ("confirm", "order-bargain", "item-1"),
+    ]
     assert order["order_status"] == "shipped"
 
 

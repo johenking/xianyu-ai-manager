@@ -83,14 +83,19 @@ class ClassifyConfirmRetTests(unittest.TestCase):
             with self.subTest(ret=ret):
                 self.assertEqual(classify_confirm_ret([ret])[0], "already_shipped")
 
-    def test_session_and_token_expired(self):
+    def test_session_expired_is_session_invalid(self):
+        self.assertEqual(
+            classify_confirm_ret(["FAIL_SYS_SESSION_EXPIRED::Session过期"])[0], "session_invalid"
+        )
+
+    def test_token_expired_is_its_own_retryable_category(self):
+        # 令牌过期与会话失效分开：平台随失败响应下发新令牌，可就地重试一次
         for ret in (
-            "FAIL_SYS_SESSION_EXPIRED::Session过期",
             "FAIL_SYS_TOKEN_EXOIRED::令牌过期",
             "FAIL_SYS_TOKEN_EXPIRED::令牌过期",
         ):
             with self.subTest(ret=ret):
-                self.assertEqual(classify_confirm_ret([ret])[0], "session_invalid")
+                self.assertEqual(classify_confirm_ret([ret])[0], "token_expired")
 
     def test_risk_control(self):
         for ret in (

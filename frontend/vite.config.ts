@@ -154,5 +154,7 @@ export default defineConfig({
     // 高负载下避免异步 waitFor 被资源竞争击穿
     testTimeout: 15000,
     hookTimeout: 15000,
+    // Node 25+ 自带的全局 localStorage 会挡住 jsdom 的实现，测试进程里关掉它
+    execArgv: ['--no-experimental-webstorage'],
   },
 });

@@ -543,6 +543,8 @@ class LiveAIReplyTests(unittest.IsolatedAsyncioTestCase):
             "chat-1",
             "buyer-1",
             "实时异步回复",
+            respect_pause=True,
+            item_id="item-1",
         )
 
 

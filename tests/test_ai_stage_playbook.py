@@ -262,6 +262,8 @@ class TrustedContextTests(StagePlaybookTestBase):
     def test_ambiguous_clarifies_twice_then_escalates(self):
         self._insert_order("order-a", "pending_ship")
         self._insert_order("order-b", "shipped")
+        # 别的买家的订单不能出现在候选里。
+        self._insert_order("order-x", "pending_ship", buyer_id="buyer-2")
         replies = []
         with patch.object(self.engine, "order_aware_enabled", return_value=True), \
                 patch.object(self.engine, "_call_configured_model") as model:
@@ -273,14 +275,15 @@ class TrustedContextTests(StagePlaybookTestBase):
                     )
                 )
         model.assert_not_called()
-        self.assertEqual(
-            replies,
-            [
-                AIReplyEngine.AMBIGUOUS_CLARIFY_REPLY,
-                AIReplyEngine.AMBIGUOUS_CLARIFY_REPLY,
-                AIReplyEngine.AMBIGUOUS_ESCALATE_REPLY,
-            ],
-        )
+        self.assertEqual(len(replies), 3)
+        for reply in replies[:2]:
+            # 前两次澄清：固定开头，再列出本买家订单尾号供选择。
+            self.assertTrue(reply.startswith(AIReplyEngine.AMBIGUOUS_CLARIFY_REPLY), reply)
+            self.assertIn("可以回复序号或订单尾号", reply)
+            self.assertIn("尾号er-a", reply)
+            self.assertIn("尾号er-b", reply)
+            self.assertNotIn("er-x", reply)
+        self.assertEqual(replies[2], AIReplyEngine.AMBIGUOUS_ESCALATE_REPLY)
 
     def test_ambiguous_clarify_count_ignores_old_records(self):
         with self.db.lock:

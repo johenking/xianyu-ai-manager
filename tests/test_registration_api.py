@@ -1143,29 +1143,45 @@ class RegistrationAdminAPITests(RegistrationAPIFixture):
         self.assertNotIn(fingerprint, response.text)
         self.assertTrue(response.json()["sections"]["smtp"]["verified"])
 
-    def test_legacy_invite_routes_return_gone_and_user_management_remains(self):
+    def test_admin_invite_routes_work_and_user_management_remains(self):
+        # 2026-08-29 起注册邀请码已恢复并强制（见 docs 提交 348a266），
+        # 旧的「返回 410 已移除」断言随之作废：管理员可生成、查看、作废邀请码。
+        anonymous = self.client.get("/api/admin/registration/invites")
+        self.assertIn(anonymous.status_code, {401, 403})
+
         headers = self.admin_headers()
         created = self.client.post(
             "/api/admin/registration/invites",
             headers=headers,
             json={"count": 2, "valid_days": 7, "note": "pilot"},
         )
-        self.assertEqual(created.status_code, 410, created.text)
-        self.assertEqual(
-            created.json()["code"],
-            "INVITATION_REGISTRATION_REMOVED",
-        )
+        self.assertEqual(created.status_code, 200, created.text)
+        invites = created.json()["invites"]
+        self.assertEqual(len(invites), 2)
+        self.assertTrue(all(item["code"].startswith("REG-") for item in invites))
+        self.assertTrue(all(item["status"] == "active" for item in invites))
 
         listed = self.client.get(
             "/api/admin/registration/invites",
             headers=headers,
         )
-        self.assertEqual(listed.status_code, 410)
+        self.assertEqual(listed.status_code, 200, listed.text)
+        self.assertIn("invite_required", listed.json())
+        self.assertEqual(len(listed.json()["invites"]), 2)
+
         revoked = self.client.delete(
-            "/api/admin/registration/invites/1",
+            f"/api/admin/registration/invites/{invites[0]['id']}",
             headers=headers,
         )
-        self.assertEqual(revoked.status_code, 410, revoked.text)
+        self.assertEqual(revoked.status_code, 200, revoked.text)
+        statuses = {
+            item["id"]: item["status"]
+            for item in self.client.get(
+                "/api/admin/registration/invites", headers=headers
+            ).json()["invites"]
+        }
+        self.assertNotEqual(statuses[invites[0]["id"]], "active")
+        self.assertEqual(statuses[invites[1]["id"]], "active")
 
         self.assertTrue(
             self.db.create_user(
