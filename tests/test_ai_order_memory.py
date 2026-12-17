@@ -49,16 +49,6 @@ class AIOrderMemoryTests(unittest.TestCase):
             )
             self.db.conn.commit()
 
-    def test_text_order_id_extraction_requires_order_context(self):
-        self.assertEqual(
-            XianyuLive._extract_text_order_id("请查订单号：1234567890123456789"),
-            "1234567890123456789",
-        )
-        self.assertEqual(
-            XianyuLive._extract_text_order_id("我的手机号是1234567890123456789"),
-            None,
-        )
-
     def test_scope_requires_owner_and_never_uses_polluted_conversation(self):
         self.engine.save_conversation(
             "chat-1", "account-1", "buyer-1", "item-1", "buyer", "polluted",
@@ -130,7 +120,7 @@ class AIOrderMemoryTests(unittest.TestCase):
         self.assertNotIn("history-b", text)
         self.assertNotIn("draft-a", text)
 
-    def test_only_tail_current_question_is_removed_from_history(self):
+    def test_current_question_removed_from_history_everywhere(self):
         context = [
             {"role": "buyer", "content": "same question"},
             {"role": "assistant", "content": "older answer"},
@@ -139,10 +129,7 @@ class AIOrderMemoryTests(unittest.TestCase):
 
         result = self.engine._drop_current_message_from_context(context, "same question")
 
-        # Equal text in an earlier event belongs to that earlier question.  A
-        # repeated short answer such as “有” must keep its own preceding turn.
-        self.assertEqual(result, context[:-1])
-        self.assertEqual(len(context), 3)
+        self.assertEqual(result, [{"role": "assistant", "content": "older answer"}])
 
     def test_recent_limit_restores_stable_chronological_order(self):
         for index in range(3):
@@ -270,7 +257,7 @@ class AIOrderMemoryAsyncTests(unittest.IsolatedAsyncioTestCase):
         live.myid = "seller-1"
         return live
 
-    async def test_formal_call_shape_includes_verified_order_scope(self):
+    async def test_formal_call_shape_does_not_include_order_scope(self):
         live = self._live()
         generate = AsyncMock(return_value="legacy reply")
         with (
@@ -289,8 +276,8 @@ class AIOrderMemoryAsyncTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(reply, "legacy reply")
         kwargs = generate.await_args.kwargs
-        self.assertEqual(kwargs["order_id"], "order-a")
-        self.assertEqual(kwargs["order_scope"], "exact")
+        self.assertNotIn("order_id", kwargs)
+        self.assertNotIn("order_scope", kwargs)
         self.assertNotIn("shadow", kwargs)
 
     async def test_shadow_timeout_keeps_concurrency_gate_until_provider_finishes(self):

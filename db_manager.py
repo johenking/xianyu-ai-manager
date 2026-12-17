@@ -60,7 +60,6 @@ from account_session_refresh import (
     supports_automatic_refresh,
 )
 from client_browser_login import (
-    CLIENT_RENEWAL_ACTION_GRACE_SECONDS,
     RENEWAL_TASK_TTL_SECONDS,
     ClientBrowserError,
     normalize_browser_family,
@@ -4109,124 +4108,6 @@ class DBManager:
                 raise
             self.conn.commit()
         return payload
-
-    def commit_validated_client_renewal(
-        self,
-        expected: Dict[str, Any],
-        *,
-        cookie_value: str,
-        browser_user_agent: str,
-    ) -> Dict[str, Any]:
-        """Atomically accept a validated renewal and finish its one-time task.
-
-        Runtime handoff happens afterwards. Once accepted, task expiration or
-        cancellation cannot turn a committed credential update into a failure.
-        The snapshot is internal credential material and must never be logged.
-        """
-        with self.lock:
-            if self.conn.in_transaction:
-                return {"state": "error", "reason": "renewal_transaction_busy"}
-            try:
-                self.conn.execute("BEGIN IMMEDIATE")
-                account_id = expected["account_id"]
-                owner = int(expected["user_id"])
-                renewal = expected["renewal_task"]
-                current = self.get_cookie_details(account_id) or {}
-                if (
-                    current.get("user_id") != owner
-                    or str(current.get("xianyu_unb") or "") != expected["unb"]
-                    or self._extract_cookie_unb(cookie_value) != expected["unb"]
-                    or current.get("cookie_revision") != expected["cookie_revision"]
-                    or str(current.get("value") or "") != expected["cookie_value"]
-                    or current.get("last_login_at") != expected["last_login_at"]
-                    or str(current.get("browser_user_agent") or "") != expected["browser_user_agent"]
-                    or self.get_account_proxy_config(account_id) != expected["probe_context"]["proxy"]
-                ):
-                    self.conn.rollback()
-                    return {"state": "superseded", "reason": "session_changed_during_validation"}
-                task = self.get_client_renewal_task(
-                    user_id=owner, device_id=renewal["device_id"], task_id=renewal["task_id"],
-                ) or {}
-                # Match the deployed set_client_renewal_task_state validity
-                # contract without depending on an unpublished convenience getter.
-                now = time.time()
-                active = self.conn.execute(
-                    "SELECT task_id FROM client_renewal_tasks WHERE cookie_id=? AND user_id=? "
-                    "AND ((state IN ('pending','claimed') AND expires_at>?) "
-                    "OR (state IN ('action_required','validating') AND updated_at>?)) "
-                    "ORDER BY created_at DESC, task_id LIMIT 1",
-                    (account_id, owner, now, now - 900),
-                ).fetchone()
-                device = self.get_client_browser_device(
-                    user_id=owner, device_id=renewal["device_id"],
-                ) or {}
-                binding = self.conn.execute(
-                    "SELECT 1 FROM account_renewal_bindings WHERE cookie_id=? AND user_id=? "
-                    "AND device_id=? AND revoked_at IS NULL",
-                    (account_id, owner, renewal["device_id"]),
-                ).fetchone()
-                if (
-                    task.get("account_id") != account_id
-                    or task.get("state") != renewal["expected_state"]
-                    or not active or active[0] != renewal["task_id"]
-                    or not device or device.get("revoked") or not binding
-                ):
-                    self.conn.rollback()
-                    return {"state": "superseded", "reason": "renewal_task_already_updated"}
-                now = time.time()
-                cursor = self.conn.execute(
-                    "UPDATE client_renewal_tasks SET state='success', completed_at=?, updated_at=?, "
-                    "encrypted_payload_json='', error_code='' "
-                    "WHERE task_id=? AND user_id=? AND device_id=? AND state=?",
-                    (now, now, renewal["task_id"], owner, renewal["device_id"], renewal["expected_state"]),
-                )
-                if cursor.rowcount != 1:
-                    raise RuntimeError("renewal_task_commit_conflict")
-                revision = int(expected["cookie_revision"]) + (cookie_value != expected["cookie_value"])
-                cursor = self.conn.execute(
-                    "UPDATE cookies SET value=?, cookie_revision=?, browser_user_agent=?, "
-                    "login_method='password', last_login_at=?, last_validated_at=?, last_expired_at=NULL "
-                    "WHERE id=? AND user_id=? AND cookie_revision=?",
-                    (cookie_value, revision, str(browser_user_agent or current.get("browser_user_agent") or "")[:1000],
-                     now, now, account_id, owner, expected["cookie_revision"]),
-                )
-                if cursor.rowcount != 1:
-                    raise RuntimeError("renewal_cookie_commit_conflict")
-                self.conn.commit()
-                return {"state": "committed", "cookie_revision": revision, "reason": ""}
-            except Exception as exc:
-                self.conn.rollback()
-                logger.error("续期原子提交失败: error_type={}", type(exc).__name__)
-                return {"state": "error", "reason": "renewal_commit_failed"}
-
-    def get_active_client_renewal_task(
-        self,
-        cookie_id: str,
-        now: Optional[float] = None,
-    ) -> Optional[Dict[str, Any]]:
-        """返回该账号仍在进行中的客户端续期任务，没有则 None（只读，不写库）。
-
-        这是「账号是否正在由用户本机的浏览器插件续期」的唯一事实来源：
-        续期期间服务端不会有 worker，不能拿 active_refresh_registry 判断。
-        """
-        current_time = time.time() if now is None else float(now)
-        with self.lock:
-            row = self.conn.execute(
-                "SELECT task_id, state, expires_at, updated_at "
-                "FROM client_renewal_tasks WHERE cookie_id = ? AND state IN "
-                "('pending', 'claimed', 'action_required', 'validating') "
-                "AND expires_at + (CASE WHEN state = 'action_required' THEN ? ELSE 0 END) > ? "
-                "ORDER BY created_at DESC, task_id LIMIT 1",
-                (cookie_id, CLIENT_RENEWAL_ACTION_GRACE_SECONDS, current_time),
-            ).fetchone()
-        if not row:
-            return None
-        return {
-            "task_id": row[0],
-            "state": row[1],
-            "expires_at": row[2],
-            "updated_at": row[3],
-        }
 
     def set_client_renewal_task_state(
         self,
@@ -13702,7 +13583,7 @@ class DBManager:
         """订单时段分析：按已保存的平台订单时间分桶到东八区小时/星期。
 
         口径说明（阶段B经营驾驶舱）：
-        - 时间边界沿用 created_at（与 get_order_analytics 一致），作覆盖率分母；
+        - 已知订单时间按东八区自然日过滤；缺失时间仅用 created_at 估计覆盖率分母；
         - 只有 ordered_at_utc IS NOT NULL 的订单进入时段分桶，避免把订单
           全堆到同步任务运行时刻而失真；旧订单缺成交时间会被排除，用
           coverage 字段如实回报覆盖率，供前端标注"基于 N% 有订单时间的订单"。
@@ -13723,10 +13604,32 @@ class DBManager:
             try:
                 cursor = self.conn.cursor()
                 from_clause = "orders AS o JOIN cookies AS c ON c.id = o.cookie_id"
+                # Do not use the ingestion timestamp to select known platform orders.
+                # Keep only missing-time orders on the legacy window for coverage disclosure.
+                from datetime import timezone as _timezone
+                tz = _timezone(timedelta(hours=8))
                 where_clause, params = self._analytics_where(
-                    start_date=start_date, end_date=end_date,
                     user_id=user_id, include_statuses=include_statuses,
                 )
+                known_terms, missing_terms, known_params, missing_params = [], [], [], []
+                if start_date:
+                    start = datetime.strptime(start_date, "%Y-%m-%d").replace(tzinfo=tz)
+                    known_terms.append("o.ordered_at_utc >= ?")
+                    known_params.append(int(start.timestamp()))
+                    missing_terms.append("o.created_at >= ?")
+                    missing_params.append(start.strftime("%Y-%m-%d 00:00:00"))
+                if end_date:
+                    end = datetime.strptime(end_date, "%Y-%m-%d").replace(tzinfo=tz) + timedelta(days=1)
+                    known_terms.append("o.ordered_at_utc < ?")
+                    known_params.append(int(end.timestamp()))
+                    missing_terms.append("o.created_at < ?")
+                    missing_params.append(end.strftime("%Y-%m-%d 00:00:00"))
+                if known_terms:
+                    where_clause += (" AND ((o.ordered_at_utc IS NOT NULL AND "
+                                     + " AND ".join(known_terms)
+                                     + ") OR (o.ordered_at_utc IS NULL AND "
+                                     + " AND ".join(missing_terms) + "))")
+                    params.extend(known_params + missing_params)
 
                 # 覆盖率：分母=窗口内有效订单，分子=其中有成交时间的订单
                 cursor.execute(f"""
@@ -13793,21 +13696,28 @@ class DBManager:
 
                 cursor.execute(f"""
                     SELECT
-                        date(o.ordered_at_utc, 'unixepoch', '+8 hours') AS order_date,
+                        date(o.ordered_at_utc, 'unixepoch', '+8 hours') AS date,
                         strftime('%w', o.ordered_at_utc, 'unixepoch', '+8 hours') AS weekday,
                         COUNT(DISTINCT o.order_id) AS order_count,
                         SUM(o.paid_amount_fen) / 100.0 AS amount
                     FROM {from_clause}
                     {bucket_where}
-                    GROUP BY order_date, weekday
-                    ORDER BY order_date ASC
+                    GROUP BY date
+                    ORDER BY date ASC
                 """, params)
                 daily = [{
-                    'date': r[0],
-                    'weekday': r[1],
-                    'order_count': r[2],
+                    'date': r[0], 'weekday': r[1], 'order_count': r[2],
                     'amount': round(r[3] or 0, 2),
                 } for r in cursor.fetchall()]
+
+                if start_date and end_date:
+                    first = datetime.strptime(start_date, "%Y-%m-%d").date()
+                    last = datetime.strptime(end_date, "%Y-%m-%d").date()
+                    by_date = {entry['date']: entry for entry in daily}
+                    daily = [by_date.get(day.isoformat(), {
+                        'date': day.isoformat(), 'weekday': str((day.weekday() + 1) % 7),
+                        'order_count': 0, 'amount': 0.0,
+                    }) for day in (first + timedelta(days=i) for i in range((last - first).days + 1))]
 
                 sufficient_data = (
                     total_orders >= 20
@@ -14976,6 +14886,96 @@ class DBManager:
                 logger.error(f"批量保存技能AI提示词失败: {type(e).__name__}")
                 self.conn.rollback()
                 return False
+
+
+    def commit_validated_client_renewal(
+        self,
+        expected: Dict[str, Any],
+        *,
+        cookie_value: str,
+        browser_user_agent: str,
+    ) -> Dict[str, Any]:
+        """Atomically accept a validated renewal and finish its one-time task.
+
+        Runtime handoff happens afterwards. Once accepted, task expiration or
+        cancellation cannot turn a committed credential update into a failure.
+        The snapshot is internal credential material and must never be logged.
+        """
+        with self.lock:
+            if self.conn.in_transaction:
+                return {"state": "error", "reason": "renewal_transaction_busy"}
+            try:
+                self.conn.execute("BEGIN IMMEDIATE")
+                account_id = expected["account_id"]
+                owner = int(expected["user_id"])
+                renewal = expected["renewal_task"]
+                current = self.get_cookie_details(account_id) or {}
+                if (
+                    current.get("user_id") != owner
+                    or str(current.get("xianyu_unb") or "") != expected["unb"]
+                    or self._extract_cookie_unb(cookie_value) != expected["unb"]
+                    or current.get("cookie_revision") != expected["cookie_revision"]
+                    or str(current.get("value") or "") != expected["cookie_value"]
+                    or current.get("last_login_at") != expected["last_login_at"]
+                    or str(current.get("browser_user_agent") or "") != expected["browser_user_agent"]
+                    or self.get_account_proxy_config(account_id) != expected["probe_context"]["proxy"]
+                ):
+                    self.conn.rollback()
+                    return {"state": "superseded", "reason": "session_changed_during_validation"}
+                task = self.get_client_renewal_task(
+                    user_id=owner, device_id=renewal["device_id"], task_id=renewal["task_id"],
+                ) or {}
+                # Match the deployed set_client_renewal_task_state validity
+                # contract without depending on an unpublished convenience getter.
+                now = time.time()
+                active = self.conn.execute(
+                    "SELECT task_id FROM client_renewal_tasks WHERE cookie_id=? AND user_id=? "
+                    "AND ((state IN ('pending','claimed') AND expires_at>?) "
+                    "OR (state IN ('action_required','validating') AND updated_at>?)) "
+                    "ORDER BY created_at DESC, task_id LIMIT 1",
+                    (account_id, owner, now, now - 900),
+                ).fetchone()
+                device = self.get_client_browser_device(
+                    user_id=owner, device_id=renewal["device_id"],
+                ) or {}
+                binding = self.conn.execute(
+                    "SELECT 1 FROM account_renewal_bindings WHERE cookie_id=? AND user_id=? "
+                    "AND device_id=? AND revoked_at IS NULL",
+                    (account_id, owner, renewal["device_id"]),
+                ).fetchone()
+                if (
+                    task.get("account_id") != account_id
+                    or task.get("state") != renewal["expected_state"]
+                    or not active or active[0] != renewal["task_id"]
+                    or not device or device.get("revoked") or not binding
+                ):
+                    self.conn.rollback()
+                    return {"state": "superseded", "reason": "renewal_task_already_updated"}
+                now = time.time()
+                cursor = self.conn.execute(
+                    "UPDATE client_renewal_tasks SET state='success', completed_at=?, updated_at=?, "
+                    "encrypted_payload_json='', error_code='' "
+                    "WHERE task_id=? AND user_id=? AND device_id=? AND state=?",
+                    (now, now, renewal["task_id"], owner, renewal["device_id"], renewal["expected_state"]),
+                )
+                if cursor.rowcount != 1:
+                    raise RuntimeError("renewal_task_commit_conflict")
+                revision = int(expected["cookie_revision"]) + (cookie_value != expected["cookie_value"])
+                cursor = self.conn.execute(
+                    "UPDATE cookies SET value=?, cookie_revision=?, browser_user_agent=?, "
+                    "login_method='password', last_login_at=?, last_validated_at=?, last_expired_at=NULL "
+                    "WHERE id=? AND user_id=? AND cookie_revision=?",
+                    (cookie_value, revision, str(browser_user_agent or current.get("browser_user_agent") or "")[:1000],
+                     now, now, account_id, owner, expected["cookie_revision"]),
+                )
+                if cursor.rowcount != 1:
+                    raise RuntimeError("renewal_cookie_commit_conflict")
+                self.conn.commit()
+                return {"state": "committed", "cookie_revision": revision, "reason": ""}
+            except Exception as exc:
+                self.conn.rollback()
+                logger.error("续期原子提交失败: error_type={}", type(exc).__name__)
+                return {"state": "error", "reason": "renewal_commit_failed"}
 
 
 

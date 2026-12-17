@@ -20,6 +20,12 @@ import {
 } from '../services/api';
 import BusinessInsights from './BusinessInsights';
 
+// 本组保持所选周期请求的独立回归；真实七日取数与组合渲染由 RollingOrderWeek.test.tsx 验证。
+vi.mock('./useRollingOrderWeek', () => ({ useRollingOrderWeek: () => ({
+  window: { start_date: '2026-07-05', end_date: '2026-07-11' },
+  days: null, loading: false, error: '', coverage: null, checkedAt: null, retry: () => {},
+}) }));
+
 vi.mock('../services/api', () => ({
   getTrafficAnalytics: vi.fn(),
   getBuyerBehaviorAnalytics: vi.fn(),
@@ -251,6 +257,7 @@ describe('BusinessInsights', () => {
     render(<BusinessInsights range={range} />);
 
     expect((await screen.findAllByText('240')).length).toBeGreaterThanOrEqual(2);
+    expect(screen.queryByText('1,200')).not.toBeInTheDocument();
     expect(screen.getByText(/流量建议待补充：至少需要 14 天且 20 个接近四小时采样的有效观测窗口/)).toBeInTheDocument();
     expect(screen.getByText('观测窗口增量')).toBeInTheDocument();
     expect(screen.getByText('增量属于整个窗口，不能细分到单小时')).toBeInTheDocument();
@@ -295,40 +302,8 @@ describe('BusinessInsights', () => {
 
     expect(await screen.findByText(/历史快照仍可查看/)).toBeInTheDocument();
     expect(screen.getByText('240')).toBeInTheDocument();
+    expect(screen.queryByText('1,200')).not.toBeInTheDocument();
     expect(screen.queryByText('真实商品流量采集尚未启用')).not.toBeInTheDocument();
-  });
-
-  it('omits the exposure dimension the detail-page adapter cannot observe', async () => {
-    vi.mocked(getItemMetricStatus).mockResolvedValue({
-      adapter_available: true,
-      enabled_accounts: 1,
-      accounts: [],
-    });
-    vi.mocked(getItemTrafficAnalytics).mockResolvedValue({
-      ...emptyItemTraffic,
-      snapshot_count: 3,
-      valid_snapshot_count: 3,
-      valid_observation_window_count: 3,
-      recommendation_window_count: 3,
-      recommendation_distinct_days: 2,
-      distinct_days: 2,
-      totals: { exposure_delta: null, view_delta: 240, want_delta: 18 },
-      items: [{
-        item_id: 'item-1',
-        snapshot_count: 3,
-        observation_window_count: 3,
-        exposure_delta: null,
-        view_delta: 240,
-        want_delta: 18,
-      }],
-    });
-    render(<BusinessInsights range={range} />);
-
-    expect(await screen.findByText('商品流量')).toBeInTheDocument();
-    expect(screen.queryByText('曝光增量')).not.toBeInTheDocument();
-    expect(screen.queryByText('曝光')).not.toBeInTheDocument();
-    expect(screen.getByText('浏览增量')).toBeInTheDocument();
-    expect(screen.getByText('想要增量')).toBeInTheDocument();
   });
 
   it('shows metric status failures without hiding the other analytics', async () => {

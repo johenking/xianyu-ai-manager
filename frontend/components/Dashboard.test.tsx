@@ -4,8 +4,14 @@ import '@testing-library/jest-dom/vitest';
 import React from 'react';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { getDashboardSummary, getValidOrders, getTrafficAnalytics, getBuyerBehaviorAnalytics, getItemPerformanceAnalytics, getItemTrafficAnalytics, getItemMetricStatus, getGlobalDashboardSummary } from '../services/api';
+import { getDashboardSummary, getValidOrders, getTrafficAnalytics, getBuyerBehaviorAnalytics, getItemPerformanceAnalytics, getItemTrafficAnalytics, getItemMetricStatus, getDashboardLayout, saveDashboardLayout } from '../services/api';
 import Dashboard, { DASHBOARD_REFRESH_MS } from './Dashboard';
+
+// 固定七日请求单独测试，不影响本组对顶部摘要和所选周期刷新次数的检查。
+vi.mock('./useRollingOrderWeek', () => ({ useRollingOrderWeek: () => ({
+  window: { start_date: '2026-07-05', end_date: '2026-07-11' },
+  days: null, loading: false, error: '', coverage: null, checkedAt: null, retry: () => {},
+}) }));
 
 vi.mock('../services/api', () => ({
   getDashboardSummary: vi.fn(),
@@ -15,11 +21,11 @@ vi.mock('../services/api', () => ({
   getItemPerformanceAnalytics: vi.fn(),
   getItemTrafficAnalytics: vi.fn(),
   getItemMetricStatus: vi.fn(),
-  getGlobalDashboardSummary: vi.fn(),
-  getAdminAgentSummary: vi.fn(),
-  getDashboardInventory: vi.fn(),
   getDashboardLayout: vi.fn(),
   saveDashboardLayout: vi.fn(),
+  getDashboardInventory: vi.fn(),
+  getGlobalDashboardSummary: vi.fn(),
+  getAdminAgentSummary: vi.fn(),
 }));
 
 vi.mock('@number-flow/react', () => ({
@@ -76,17 +82,12 @@ const summary = {
 describe('Dashboard summary loading', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.mocked(getDashboardLayout).mockResolvedValue(undefined as never);
+    vi.mocked(saveDashboardLayout).mockImplementation(async (value) => value);
     Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
     Object.defineProperty(navigator, 'onLine', { configurable: true, value: true });
     vi.mocked(getDashboardSummary).mockResolvedValue(summary);
     vi.mocked(getValidOrders).mockResolvedValue([]);
-    vi.mocked(getGlobalDashboardSummary).mockResolvedValue({
-      success: true,
-      scope: 'site',
-      range: summary.range,
-      current: { total_orders: 2, total_amount: 88.5 },
-      previous: { total_orders: 1, total_amount: 40 },
-    });
     vi.mocked(getTrafficAnalytics).mockResolvedValue({
       coverage: { total_orders: 0, with_ordered_at: 0, coverage_rate: 0 },
       time_coverage: { total_orders: 0, with_ordered_at: 0, coverage_rate: 0 },
@@ -234,7 +235,7 @@ describe('Dashboard summary loading', () => {
     render(<Dashboard />);
 
     expect(await screen.findByLabelText('今日营收 ¥88.50')).toBeInTheDocument();
-    await waitFor(() => expect(getItemMetricStatus).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(getTrafficAnalytics).toHaveBeenCalledTimes(1));
     const scheduled = timeoutSpy.mock.calls.find(([, delay]) => delay === DASHBOARD_REFRESH_MS);
     expect(scheduled).toBeDefined();
 
@@ -244,10 +245,10 @@ describe('Dashboard summary loading', () => {
 
     expect(getDashboardSummary).toHaveBeenCalledTimes(2);
     expect(getTrafficAnalytics).toHaveBeenCalledTimes(1);
-    expect(getBuyerBehaviorAnalytics).toHaveBeenCalledTimes(1);
-    expect(getItemPerformanceAnalytics).toHaveBeenCalledTimes(1);
-    expect(getItemTrafficAnalytics).toHaveBeenCalledTimes(1);
-    expect(getItemMetricStatus).toHaveBeenCalledTimes(1);
+    expect(getBuyerBehaviorAnalytics).not.toHaveBeenCalled();
+    expect(getItemPerformanceAnalytics).not.toHaveBeenCalled();
+    expect(getItemTrafficAnalytics).not.toHaveBeenCalled();
+    expect(getItemMetricStatus).not.toHaveBeenCalled();
   });
 
   it('silently refreshes business insights when summary data actually changes', async () => {
@@ -274,7 +275,7 @@ describe('Dashboard summary loading', () => {
     expect(await screen.findByLabelText('今日营收 ¥120.00')).toBeInTheDocument();
     // 摘要指纹变化 → 经营分析静默跟刷一轮
     await waitFor(() => expect(getTrafficAnalytics).toHaveBeenCalledTimes(2));
-    await waitFor(() => expect(getBuyerBehaviorAnalytics).toHaveBeenCalledTimes(2));
+    expect(getBuyerBehaviorAnalytics).not.toHaveBeenCalled();
   });
 
   it('rolls the revenue and order totals in both directions when live data changes', async () => {

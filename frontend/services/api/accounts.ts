@@ -37,14 +37,6 @@ export const getAccountDetails = async (): Promise<AccountDetail[]> => {
     login_method_label: item.login_method_label,
     auto_refresh_supported: Boolean(item.auto_refresh_supported),
     has_l3_memory: Boolean(item.has_l3_memory),
-    proxy_enabled: Boolean(item.proxy_enabled),
-    proxy_server: item.proxy_server || '',
-    proxy_username: item.proxy_username || '',
-    proxy_password_set: Boolean(item.proxy_password_set),
-    proxy_region: item.proxy_region || '',
-    proxy_last_ip: item.proxy_last_ip || '',
-    proxy_last_status: item.proxy_last_status || '',
-    proxy_last_check_at: item.proxy_last_check_at ?? null,
     reauth_required: Boolean(item.reauth_required),
     reauth_action: item.reauth_action,
     last_login_at: item.last_login_at ?? null,
@@ -333,10 +325,8 @@ export const addAccountCookie = async (data: { id?: string; value: string }): Pr
   return post('/cookies', data);
 };
 
-export const generateQRLogin = async (cid?: string): Promise<{ success: boolean; session_id?: string; qr_code_url?: string; message?: string; error_code?: string; retryable?: boolean }> => {
-  // 重登已有账号时带 cid：后端据此让扫码全流程走该账号的住宅代理出口；
-  // 新增账号不传 cid，保持直连原行为。
-  return post('/qr-login/generate', cid ? { cid } : undefined);
+export const generateQRLogin = async (): Promise<{ success: boolean; session_id?: string; qr_code_url?: string; message?: string; error_code?: string; retryable?: boolean }> => {
+  return post('/qr-login/generate');
 };
 
 export const checkQRLoginStatus = async (sessionId: string): Promise<QRLoginStatusResponse> => {
@@ -424,41 +414,6 @@ export const updateAccountCookieRefreshSettings = async (id: string, data: {
   cookie_refresh_interval_minutes: number;
 }): Promise<any> => {
   return put(`/cookies/${id}/cookie-refresh-settings`, data);
-};
-
-export interface AccountProxyView {
-  proxy_enabled: boolean;
-  proxy_server: string;
-  proxy_username: string;
-  proxy_password_set: boolean;
-  proxy_bypass?: string;
-  proxy_region: string;
-  proxy_last_ip: string;
-  proxy_last_status: string;
-  proxy_last_check_at: number | null;
-}
-
-export interface ProxyProbeResult {
-  ok: boolean;
-  ip: string;
-  status: string;
-  error: string;
-}
-
-// proxy_password: 省略/undefined 表示保留原密码，空串表示清空
-export const updateAccountProxy = async (id: string, data: {
-  proxy_enabled: boolean;
-  proxy_server: string;
-  proxy_username?: string;
-  proxy_password?: string;
-  proxy_region?: string;
-  proxy_bypass?: string;
-}): Promise<{ success: boolean; message: string; data: AccountProxyView }> => {
-  return put(`/cookies/${id}/proxy`, data);
-};
-
-export const testAccountProxy = async (id: string): Promise<{ success: boolean; data: ProxyProbeResult }> => {
-  return post(`/cookies/${id}/proxy/test`, {});
 };
 
 export const getAllAISettings = async (): Promise<Record<string, AIReplySettings>> => {

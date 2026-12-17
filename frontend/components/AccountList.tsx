@@ -2,7 +2,6 @@ import React, { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { AccountDetail, AccountSessionRefreshStatus, AIProviderProfile, AIReplySettings, AutoReplyDiagnostics } from '../types';
 import AITrainingLab from './AITrainingLab';
-import SupportInbox from './SupportInbox';
 import ModelSelector from './ModelSelector';
 import { InlineNotice, StatusBadge, ToggleControl } from './ui/StatusControls';
 import { confirmDialog } from './ui/ConfirmDialog';
@@ -37,8 +36,6 @@ import {
   updateAccountPauseDuration,
   updateAccountCookie,
   updateAccountCookieRefreshSettings,
-  updateAccountProxy,
-  testAccountProxy,
   updateAccountAISettings,
   getAllAISettings,
   getAccountAISettings,
@@ -53,7 +50,7 @@ import {
   getAiReplyStrategies,
   updateAiReplyStrategies
 } from '../services/api';
-import type { BrowserInteractionAction, ReplyStrategy, ProxyProbeResult } from '../services/api';
+import type { BrowserInteractionAction, ReplyStrategy } from '../services/api';
 import type {
   ClientBrowserDevicePublic,
   ClientBrowserLoginSession,
@@ -63,7 +60,7 @@ import {
   Plus, Power, Edit2, Trash2, QrCode, X, Check, Loader2,
   MessageSquare, RefreshCw, Save, User, Clock, MessageCircle,
   Upload, Key, Bot, Settings, ExternalLink, Chrome, Copy,
-  Smartphone, ChevronDown, ChevronUp, AlertTriangle, ShieldCheck, Globe
+  Smartphone, ChevronDown, ChevronUp, AlertTriangle, ShieldCheck
 } from 'lucide-react';
 
 type ModalType = 'edit' | 'ai-settings' | null;
@@ -160,8 +157,8 @@ const isLoopbackHostname = (hostname: string) => {
   return normalized === 'localhost' || normalized === '127.0.0.1' || normalized === '::1';
 };
 
-// 正式控制台域名使用服务端 Chrome，但与回环的窗口呈现方式不同：回环弹出本机
-// 窗口，正式域名在网页内显示云端画面；陌生域名继续使用浏览器扩展。
+// 正式控制台域名与回环同等视为“本机”：服务与用户都在这台 Mac 上，公网域名只是
+// 经本机 cloudflared 隧道回流，不应因地址栏写法被当成远程用户。
 // 与后端 browser_extension_pairing.PUBLIC_CONSOLE_ORIGIN 保持一致。
 const SERVER_BROWSER_CONSOLE_HOSTS = ['xianyu.cxywjx.top'];
 
@@ -186,17 +183,6 @@ const reauthActionLabel = (account: AccountDetail) => {
   return '重新登录';
 };
 
-// 刷新按钮做的是哪件事，取决于后端会走哪条续签路径：有浏览器记忆走免密续签
-// （自动经该账号的住宅代理），否则通知绑定的插件设备代续期。以前一律显示
-// 「立即刷新 Cookie」，用户无从判断点下去会发生什么。
-const refreshActionLabel = (account: AccountDetail) => {
-  if (!account.auto_refresh_supported) return reauthActionLabel(account);
-  if (account.has_l3_memory) {
-    return account.proxy_enabled ? '免密续签（走该账号代理）' : '免密续签';
-  }
-  return '通知绑定设备续期';
-};
-
 const RETRYABLE_SESSION_ERROR_CODES = new Set([
   'token_probe_exception',
   'token_probe_failed',
@@ -217,11 +203,9 @@ const sessionStatusMessage = (status: AccountSessionRefreshStatus) => (
 );
 
 const AccountList: React.FC<AccountListProps> = () => {
-  const consoleHostname = window.location.hostname;
-  const isLoopbackConsole = isLoopbackHostname(consoleHostname);
-  const canUseServerBrowser = isServerBrowserHostname(consoleHostname);
-  const usesEmbeddedCloudBrowser = canUseServerBrowser && !isLoopbackConsole;
-  const serverBrowserLabel = usesEmbeddedCloudBrowser ? '云端 Chrome' : '本机 Chrome';
+  // 服务就运行在用户本机 Mac 上，服务端 Chrome 登录是零安装主路径。回环与正式
+  // 控制台域名都视为“本机”；其余（陌生域名）回落到网页二维码/扩展。
+  const canUseServerBrowser = isServerBrowserHostname(window.location.hostname);
   const [accounts, setAccounts] = useState<AccountDetail[]>([]);
   const [loading, setLoading] = useState(true);
   const [showAddModal, setShowAddModal] = useState(false);
@@ -282,8 +266,6 @@ const AccountList: React.FC<AccountListProps> = () => {
   const [editingAccount, setEditingAccount] = useState<AccountDetail | null>(null);
   const [trainingAccount, setTrainingAccount] = useState<AccountDetail | null>(null);
   const [diagnostics, setDiagnostics] = useState<Record<string, AutoReplyDiagnostics>>({});
-  const diagnosisGenerationRef = useRef<Record<string, number>>({});
-  const aiSettingsLoadGenerationRef = useRef(0);
   const [diagnosingId, setDiagnosingId] = useState<string>('');
   const [sessionStatuses, setSessionStatuses] = useState<Record<string, AccountSessionRefreshStatus>>({});
   const [refreshingSessionId, setRefreshingSessionId] = useState<string>('');
@@ -301,9 +283,6 @@ const AccountList: React.FC<AccountListProps> = () => {
   const [passwordInteraction, setPasswordInteraction] = useState<BrowserInteractionDescriptor | null>(null);
   const [passwordSubmitting, setPasswordSubmitting] = useState(false);
   const [officialWindowAccount, setOfficialWindowAccount] = useState('');
-  // 重登流程锁定的账号 id：扫码时据此把该账号的住宅代理透传给后端；
-  // 新增账号流程为空串（直连原行为）。
-  const reauthAccountIdRef = useRef<string>('');
   const [officialWindowStatus, setOfficialWindowStatus] = useState<AddLoginStatus>('idle');
   const [officialWindowMessage, setOfficialWindowMessage] = useState('');
   const [officialInteraction, setOfficialInteraction] = useState<BrowserInteractionDescriptor | null>(null);
@@ -322,16 +301,7 @@ const AccountList: React.FC<AccountListProps> = () => {
     pause_duration: 0,
     cookie_refresh_enabled: false,
     cookie_refresh_interval_minutes: DEFAULT_COOKIE_REFRESH_INTERVAL_MINUTES,
-    proxy_enabled: false,
-    proxy_server: '',
-    proxy_username: '',
-    proxy_password: '',
-    proxy_region: '',
   });
-  // 代理密码是否已保存过（已保存时占位符提示"留空不修改"）
-  const [proxyPasswordSaved, setProxyPasswordSaved] = useState(false);
-  const [proxyTesting, setProxyTesting] = useState(false);
-  const [proxyTestResult, setProxyTestResult] = useState<ProxyProbeResult | null>(null);
 
   // AI设置表单状态
   const [aiSettings, setAiSettings] = useState<AIReplySettings>({
@@ -348,7 +318,6 @@ const AccountList: React.FC<AccountListProps> = () => {
     custom_prompts: '',
   });
   const [saving, setSaving] = useState(false);
-  const [supportOpen, setSupportOpen] = useState(() => /^#support=[a-f0-9]{32}$/.test(location.hash));
   const [aiProviders, setAiProviders] = useState<AIProviderProfile[]>([]);
   const [testingProvider, setTestingProvider] = useState(false);
   const [refreshingModels, setRefreshingModels] = useState(false);
@@ -643,7 +612,6 @@ const AccountList: React.FC<AccountListProps> = () => {
 
   const openAddAccountModal = () => {
     setReauthReminderAccounts([]);
-    reauthAccountIdRef.current = '';
     setShowAddModal(true);
   };
 
@@ -886,8 +854,8 @@ const AccountList: React.FC<AccountListProps> = () => {
     }
   };
 
-  // 本机助手已彻底移除：陌生域名的“当前设备浏览器”通道由扩展承接；回环弹出
-  // 服务端本机 Chrome，正式域名则在网页内嵌同一个服务端 Chrome 会话。
+  // 本机助手已彻底移除：非回环（远程）访问时，“当前设备浏览器”通道统一由浏览器扩展
+  // 桥接承接；回环访问的主路径是服务端本机 Chrome（startBrowserQRLogin）。
   const startClientBrowserLogin = (mode: 'qr' | 'sms' | 'password') => (
     startExtensionClientBrowserLogin(mode)
   );
@@ -1076,19 +1044,11 @@ const AccountList: React.FC<AccountListProps> = () => {
       pause_duration: account.pause_duration || 0,
       cookie_refresh_enabled: account.cookie_refresh_enabled || false,
       cookie_refresh_interval_minutes: account.cookie_refresh_interval_minutes || DEFAULT_COOKIE_REFRESH_INTERVAL_MINUTES,
-      proxy_enabled: Boolean(account.proxy_enabled),
-      proxy_server: account.proxy_server || '',
-      proxy_username: account.proxy_username || '',
-      proxy_password: '',
-      proxy_region: account.proxy_region || '',
     });
-    setProxyPasswordSaved(Boolean(account.proxy_password_set));
-    setProxyTestResult(null);
     setActiveModal('edit');
   };
 
   const openAIModal = async (account: AccountDetail) => {
-    const generation = ++aiSettingsLoadGenerationRef.current;
     setEditingAccount(account);
     setAiSaveNotice(null);
     setReplyStrategies([]);
@@ -1108,7 +1068,6 @@ const AccountList: React.FC<AccountListProps> = () => {
             error: error instanceof Error ? error.message : '高级回复策略加载失败',
           })),
       ]);
-      if (generation !== aiSettingsLoadGenerationRef.current) return;
       setAiProviders(providerResult.providers);
       setReplyStrategies(strategyResult.data);
       setReplyStrategiesError(strategyResult.error);
@@ -1140,35 +1099,25 @@ const AccountList: React.FC<AccountListProps> = () => {
       });
     } catch (e) {
       console.error('Failed to load AI settings:', e);
-      if (generation === aiSettingsLoadGenerationRef.current) {
-        setPageNotice({ tone: 'error', text: e instanceof Error ? e.message : 'AI 设置加载失败，请重试' });
-      }
-      // 未读到当前账号的设置时，不展示默认关闭或上个账号的可编辑表单。
-      return;
+      replyStrategiesBaselineRef.current = JSON.stringify([]);
+      setReplyStrategiesError(e instanceof Error ? e.message : 'AI 设置加载失败');
+      setReplyStrategiesExpanded(true);
     } finally {
-      if (generation === aiSettingsLoadGenerationRef.current) {
-        setReplyStrategiesLoading(false);
-        setSaving(false);
-      }
+      setReplyStrategiesLoading(false);
+      setSaving(false);
     }
-    if (generation === aiSettingsLoadGenerationRef.current) setActiveModal('ai-settings');
+    setActiveModal('ai-settings');
   };
 
   const handleDiagnose = async (account: AccountDetail) => {
-    const generation = (diagnosisGenerationRef.current[account.id] || 0) + 1;
-    diagnosisGenerationRef.current[account.id] = generation;
     setDiagnosingId(account.id);
     try {
       const result = await getAutoReplyDiagnostics(account.id);
-      if (diagnosisGenerationRef.current[account.id] !== generation) return;
       setDiagnostics((current) => ({ ...current, [account.id]: result }));
     } catch (error) {
-      if (diagnosisGenerationRef.current[account.id] !== generation) return;
       setPageNotice({ tone: 'error', text: error instanceof Error ? error.message : '诊断失败' });
     } finally {
-      if (diagnosisGenerationRef.current[account.id] === generation) {
-        setDiagnosingId((current) => current === account.id ? '' : current);
-      }
+      setDiagnosingId('');
     }
   };
 
@@ -1198,7 +1147,6 @@ const AccountList: React.FC<AccountListProps> = () => {
 
   const openReauthMethod = (account: AccountDetail) => {
     loginFlowGenerationRef.current += 1;
-    reauthAccountIdRef.current = account.id;
     setReauthReminderAccounts([]);
     setActiveModal(null);
     setShowAddModal(true);
@@ -1246,56 +1194,6 @@ const AccountList: React.FC<AccountListProps> = () => {
     }
   };
 
-  const proxyConfigDirty = () => {
-    if (!editingAccount) return false;
-    return (
-      editForm.proxy_enabled !== Boolean(editingAccount.proxy_enabled) ||
-      editForm.proxy_server.trim() !== (editingAccount.proxy_server || '') ||
-      editForm.proxy_username.trim() !== (editingAccount.proxy_username || '') ||
-      editForm.proxy_region.trim() !== (editingAccount.proxy_region || '') ||
-      editForm.proxy_password.length > 0
-    );
-  };
-
-  // 测试前先落库当前代理配置（后端测试端点读的是已存配置），再实测出口 IP
-  const handleTestProxy = async () => {
-    if (!editingAccount) return;
-    if (!editForm.proxy_server.trim()) {
-      setProxyTestResult({ ok: false, ip: '', status: 'not_configured', error: '请先填写代理服务器地址' });
-      return;
-    }
-    setProxyTesting(true);
-    setProxyTestResult(null);
-    try {
-      if (proxyConfigDirty()) {
-        await updateAccountProxy(editingAccount.id, {
-          proxy_enabled: true,
-          proxy_server: editForm.proxy_server.trim(),
-          proxy_username: editForm.proxy_username.trim(),
-          ...(editForm.proxy_password || !proxyPasswordSaved
-            ? { proxy_password: editForm.proxy_password }
-            : {}),
-          proxy_region: editForm.proxy_region.trim(),
-        });
-        // 已落库：密码视为已保存，清空输入框避免重复提交明文
-        setProxyPasswordSaved(true);
-        setEditForm((prev) => ({ ...prev, proxy_password: '', proxy_enabled: true }));
-      }
-      const result = await testAccountProxy(editingAccount.id);
-      setProxyTestResult(result.data);
-      await loadAccounts();
-    } catch (error) {
-      setProxyTestResult({
-        ok: false,
-        ip: '',
-        status: 'error',
-        error: error instanceof Error ? error.message : '连通性测试失败',
-      });
-    } finally {
-      setProxyTesting(false);
-    }
-  };
-
   const handleSaveEdit = async () => {
     if (!editingAccount) return;
     setSaving(true);
@@ -1336,19 +1234,6 @@ const AccountList: React.FC<AccountListProps> = () => {
         promises.push(updateAccountCookieRefreshSettings(editingAccount.id, {
           cookie_refresh_enabled: editForm.cookie_refresh_enabled,
           cookie_refresh_interval_minutes: editForm.cookie_refresh_interval_minutes,
-        }));
-      }
-
-      if (proxyConfigDirty()) {
-        promises.push(updateAccountProxy(editingAccount.id, {
-          proxy_enabled: editForm.proxy_enabled,
-          proxy_server: editForm.proxy_server.trim(),
-          proxy_username: editForm.proxy_username.trim(),
-          // 留空且已存过密码 => 不传，保留原密码
-          ...(editForm.proxy_password || !proxyPasswordSaved
-            ? { proxy_password: editForm.proxy_password }
-            : {}),
-          proxy_region: editForm.proxy_region.trim(),
         }));
       }
 
@@ -1399,14 +1284,6 @@ const AccountList: React.FC<AccountListProps> = () => {
       if (!confirmed) {
         throw new Error('服务器返回的配置与刚保存的值不一致，请重试');
       }
-      // 保存成功后旧诊断失效；也阻止保存前发出的慢请求重新写回旧结论。
-      diagnosisGenerationRef.current[editingAccount.id] = (diagnosisGenerationRef.current[editingAccount.id] || 0) + 1;
-      setDiagnosingId((current) => current === editingAccount.id ? '' : current);
-      setDiagnostics((current) => {
-        const next = { ...current };
-        delete next[editingAccount.id];
-        return next;
-      });
       setActiveModal(null);
       await loadAccounts();
       setPageNotice({ tone: 'success', text: `AI 自动回复已${saved.ai_enabled ? '开启并保存' : '关闭并保存'}` });
@@ -1568,7 +1445,6 @@ const AccountList: React.FC<AccountListProps> = () => {
   };
 
   const createExtensionPairingForFlow = async (flowGeneration: number) => {
-    // Cancelling the interval cannot cancel an earlier HTTP request.
     const pairingGeneration = ++extensionPairingGenerationRef.current;
     const isCurrentPairing = () => (
       flowGeneration === loginFlowGenerationRef.current
@@ -1716,7 +1592,7 @@ const AccountList: React.FC<AccountListProps> = () => {
     setQrInteraction(null);
     qrHadVerificationRef.current = false;
     try {
-      const res = await generateQRLogin(reauthAccountIdRef.current || undefined);
+      const res = await generateQRLogin();
       if (flowGeneration !== loginFlowGenerationRef.current) {
         if (res.session_id) {
           await cancelQRSessionById(res.session_id, 'switched_method');
@@ -1792,7 +1668,7 @@ const AccountList: React.FC<AccountListProps> = () => {
       }
       setQrSessionId('');
     }
-    // 回环弹本机窗口，正式域名显示云端画面；陌生域名继续走扩展桥接。
+    // 本机场景直接弹本机 Chrome 窗口完成风控验证；陌生域名远程访问走扩展桥接。
     if (canUseServerBrowser) {
       await startBrowserQRLogin();
     } else {
@@ -1885,7 +1761,7 @@ const AccountList: React.FC<AccountListProps> = () => {
     if (flowGeneration !== loginFlowGenerationRef.current) return false;
     const interactionImage = status.verification_image_url || status.qr_image_url || '';
     const interaction = (
-      (status.required_action === 'interact_in_console' || usesEmbeddedCloudBrowser)
+      status.required_action === 'interact_in_console'
       && status.interaction_supported
       && status.frame_revision
       && interactionImage
@@ -1902,11 +1778,7 @@ const AccountList: React.FC<AccountListProps> = () => {
     if (activeStates.includes(status.state)) {
       if (mode === 'qr') {
         setQrStatus('waiting');
-        setQrMessage(status.message || (
-          usesEmbeddedCloudBrowser
-            ? '请扫描网页中的云端 Chrome 二维码'
-            : '请在本机 Chrome 窗口内扫码'
-        ));
+        setQrMessage(status.message || '请在服务器 Chrome 运维窗口内扫码');
         if (status.qr_image_url) setQrCodeUrl(status.qr_image_url);
       } else {
         setOfficialWindowStatus('processing');
@@ -1917,11 +1789,7 @@ const AccountList: React.FC<AccountListProps> = () => {
     if (status.state === 'verification_required') {
       if (mode === 'qr') {
         setQrStatus('verification_required');
-        setQrMessage(status.message || (
-          usesEmbeddedCloudBrowser
-            ? '请在网页内完成云端 Chrome 身份验证'
-            : '请在本机 Chrome 窗口完成身份验证'
-        ));
+        setQrMessage(status.message || '请在服务器 Chrome 运维窗口完成身份验证');
         setQrVerificationImage(status.verification_image_url || '');
       } else {
         setOfficialWindowStatus('verification_required');
@@ -1935,7 +1803,7 @@ const AccountList: React.FC<AccountListProps> = () => {
       if (mode === 'qr') {
         setQrInteraction(null);
         setQrStatus('success');
-        setQrMessage(status.message || `${serverBrowserLabel} 登录成功`);
+        setQrMessage(status.message || '本机 Chrome 登录成功');
       } else {
         setOfficialInteraction(null);
         setOfficialWindowStatus('success');
@@ -1957,7 +1825,7 @@ const AccountList: React.FC<AccountListProps> = () => {
       if (mode === 'qr') {
         setQrInteraction(null);
         setQrStatus('error');
-        setQrMessage(status.message || `${serverBrowserLabel} 登录未完成，请重新发起`);
+        setQrMessage(status.message || '本机 Chrome 登录未完成，请重新发起');
       } else {
         setOfficialInteraction(null);
         setOfficialWindowStatus('failed');
@@ -2001,7 +1869,7 @@ const AccountList: React.FC<AccountListProps> = () => {
   const startBrowserQRLogin = async () => {
     if (!canUseServerBrowser) {
       setQrStatus('error');
-      setQrMessage('服务端 Chrome 登录仅在回环地址或正式控制台域名可用；请改用网页二维码或浏览器扩展');
+      setQrMessage('本机 Chrome 登录仅在本机监控台（127.0.0.1）可用；远程访问请改用网页二维码或浏览器扩展');
       return;
     }
     loginFlowGenerationRef.current += 1;
@@ -2023,17 +1891,13 @@ const AccountList: React.FC<AccountListProps> = () => {
     setQrStatus('loading');
     setQrCodeUrl('');
     setQrSessionId('');
-    setQrMessage(
-      usesEmbeddedCloudBrowser
-        ? '正在网页内启动云端 Chrome'
-        : '正在本机打开 Chrome 登录窗口',
-    );
+    setQrMessage('正在本机打开 Chrome 登录窗口');
     setQrVerificationImage('');
     setQrInteraction(null);
     try {
       const result = await createOfficialLoginSession({
         mode: 'qr',
-        show_browser: isLoopbackConsole,
+        show_browser: true,
       });
       if (flowGeneration !== loginFlowGenerationRef.current) {
         await cancelOfficialSessionById(result.session_id);
@@ -2041,7 +1905,7 @@ const AccountList: React.FC<AccountListProps> = () => {
       }
       if (!result.success || !result.session_id) {
         setQrStatus('error');
-        setQrMessage(result.message || `${serverBrowserLabel} 登录启动失败`);
+        setQrMessage(result.message || '本机 Chrome 登录启动失败');
         return;
       }
       activeOfficialSessionRef.current = result.session_id;
@@ -2052,7 +1916,7 @@ const AccountList: React.FC<AccountListProps> = () => {
     } catch (error) {
       if (flowGeneration !== loginFlowGenerationRef.current) return;
       setQrStatus('error');
-      setQrMessage(error instanceof Error ? error.message : `${serverBrowserLabel} 登录请求失败`);
+      setQrMessage(error instanceof Error ? error.message : '本机 Chrome 登录请求失败');
     }
   };
 
@@ -2091,7 +1955,7 @@ const AccountList: React.FC<AccountListProps> = () => {
   const handleOfficialWindowLogin = async () => {
     setOfficialWindowSubmitting(true);
     try {
-      // 回环弹本机窗口，正式域名显示云端画面；陌生域名走扩展。
+      // 本机场景弹本机 Chrome 官方登录页（页内可选手机号验证码方式）；远程走扩展。
       if (canUseServerBrowser) {
         await startBrowserQRLogin();
       } else {
@@ -2176,7 +2040,7 @@ const AccountList: React.FC<AccountListProps> = () => {
     resetPasswordStatus();
     setPasswordSubmitting(true);
     try {
-      // 回环弹本机窗口，正式域名显示云端画面；陌生域名走扩展。
+      // 本机场景弹本机 Chrome 官方登录页（页内可选账号密码方式）；远程走扩展。
       if (canUseServerBrowser) {
         await startBrowserQRLogin();
       } else {
@@ -2348,9 +2212,6 @@ const AccountList: React.FC<AccountListProps> = () => {
 
       {pageNotice && <InlineNotice tone={pageNotice.tone}>{pageNotice.text}</InlineNotice>}
 
-      <button className="min-h-11 px-4 py-2 rounded-xl border border-gray-200 bg-white font-semibold" aria-expanded={supportOpen} onClick={() => setSupportOpen(!supportOpen)}>通知与人工待办</button>
-      {supportOpen && <SupportInbox accounts={accounts} />}
-
       {/* Account Grid */}
       <div className="grid grid-cols-1 gap-6">
         {accounts.map((account) => {
@@ -2402,7 +2263,7 @@ const AccountList: React.FC<AccountListProps> = () => {
                       ? account.cookie_refresh_enabled
                         ? `每 ${formatCookieRefreshInterval(account.cookie_refresh_interval_minutes)}自动续期`
                         : '可自动续期 · 定时关闭'
-                      : '到期需人工重新登录'}
+                      : '到期需人工登录'}
                    />
                    {diagnosis && (
                     <span className={`text-xs px-3 py-1.5 rounded-lg font-bold ${diagnosis.ready ? 'bg-green-50 text-green-700' : 'bg-red-50 text-red-700'}`}>
@@ -2431,7 +2292,7 @@ const AccountList: React.FC<AccountListProps> = () => {
                     onClick={() => void handleRefreshSession(account)}
                     disabled={refreshingSessionId === account.id || sessionStatus?.state === 'refreshing' || sessionStatus?.state === 'verification_required'}
                     className={`p-3 rounded-xl transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${account.auto_refresh_supported ? 'text-cyan-700 hover:bg-cyan-100' : 'text-amber-700 hover:bg-amber-100'}`}
-                    title={refreshActionLabel(account)}
+                    title={account.auto_refresh_supported ? '立即刷新 Cookie' : reauthActionLabel(account)}
                 >
                     {account.auto_refresh_supported
                       ? <RefreshCw className={`w-5 h-5 ${refreshingSessionId === account.id || sessionStatus?.state === 'refreshing' ? 'animate-spin' : ''}`} />
@@ -2610,9 +2471,7 @@ const AccountList: React.FC<AccountListProps> = () => {
                       <h3 id="add-account-title" className="text-2xl font-extrabold text-gray-900">添加账号</h3>
                       <p className="text-sm text-gray-500 mt-1">
                         {canUseServerBrowser
-                          ? usesEmbeddedCloudBrowser
-                            ? '推荐用手机扫“网页二维码”登录；也可在本页直接操作“云端 Chrome”作为备选。'
-                            : '推荐用手机扫“网页二维码”登录，零安装最稳定；也可用“本机 Chrome 登录”窗口作为备选。'
+                          ? '推荐用手机扫“网页二维码”登录，零安装最稳定；也可用“本机 Chrome 登录”窗口作为备选。'
                           : '登录和安全验证在你当前的 Chrome 或 Edge 中完成。'}
                       </p>
                     </div>
@@ -2697,11 +2556,7 @@ const AccountList: React.FC<AccountListProps> = () => {
                             <QrCode className="mt-0.5 h-5 w-5 shrink-0 text-yellow-700" />
                             <div>
 	                              <h4 className="font-bold text-gray-900">选择扫码方式</h4>
-	                              <p className="mt-1 text-sm leading-6 text-gray-600">
-                                  {usesEmbeddedCloudBrowser
-                                    ? '推荐用手机扫网页二维码；云端 Chrome 会直接显示在本页，可继续点击、拖动滑块、输入文字或按键。'
-                                    : '推荐用手机扫网页二维码，零安装、最稳定，不受浏览器风控影响；本机 Chrome 登录作为备选（适合账号密码，遇滑块/人脸可能不稳）。'}
-                                </p>
+	                              <p className="mt-1 text-sm leading-6 text-gray-600">推荐用手机扫网页二维码，零安装、最稳定，不受浏览器风控影响；本机 Chrome 登录作为备选（适合账号密码，遇滑块/人脸可能不稳）。</p>
                             </div>
                           </div>
                         </div>
@@ -2720,17 +2575,15 @@ const AccountList: React.FC<AccountListProps> = () => {
                           </button>
                           <button
                             type="button"
-                            aria-label={`${serverBrowserLabel} 登录`}
+                            aria-label="本机 Chrome 登录"
                             onClick={() => void (canUseServerBrowser ? startBrowserQRLogin() : startClientBrowserLogin('qr'))}
                             className="flex min-h-11 items-start gap-3 rounded-2xl border border-gray-200 bg-white p-4 text-left text-gray-900 transition-colors hover:bg-gray-50"
                           >
                             <Chrome className="mt-0.5 h-5 w-5 shrink-0 text-gray-600" />
                             <span>
-                              <span className="block font-bold">{serverBrowserLabel} 登录（备选）</span>
+                              <span className="block font-bold">本机 Chrome 登录（备选）</span>
                               <span className="mt-1 block text-xs font-medium text-gray-500">
-                                {usesEmbeddedCloudBrowser
-                                  ? '在本页显示云端 Chrome 官方登录页，扫码和全部验证都在当前网页处理'
-                                  : canUseServerBrowser
+                                {canUseServerBrowser
                                   ? '在本机打开 Chrome 官方登录页；适合账号密码，遇滑块 / 人脸时可能不稳定'
                                   : '打开你电脑上的 Chrome 或 Edge，完成扫码和全部验证'}
                               </span>
@@ -2797,9 +2650,7 @@ const AccountList: React.FC<AccountListProps> = () => {
                               className="ios-btn-primary inline-flex min-h-11 items-center justify-center gap-2 rounded-lg px-4 py-2 text-sm font-bold"
                             >
                               <Chrome className="h-4 w-4" />
-                              {usesEmbeddedCloudBrowser
-                                ? '在本页云端 Chrome 继续'
-                                : canUseServerBrowser ? '在本机 Chrome 窗口继续' : '在当前设备浏览器继续'}
+                              {canUseServerBrowser ? '在本机 Chrome 窗口继续' : '在当前设备浏览器继续'}
                             </button>
                           )}
 	                          {qrSessionId && ACTIVE_API_QR_STATES.has(qrStatus) && (
@@ -2830,9 +2681,7 @@ const AccountList: React.FC<AccountListProps> = () => {
                         </div>
                         <p className="mt-4 rounded-xl bg-gray-50 py-2 text-xs font-medium text-gray-400">
                           {canUseServerBrowser
-                            ? usesEmbeddedCloudBrowser
-                              ? '手机扫码型验证继续显示图片；滑块、短信或其他交互验证会直接显示在本页云端 Chrome 中。'
-                              : '手机扫码型验证继续显示图片；滑块、人脸、短信或其他交互验证会在本机自动弹出的 Chrome 窗口中完成。'
+                            ? '手机扫码型验证继续显示图片；滑块、人脸、短信或其他交互验证会在本机自动弹出的 Chrome 窗口中完成。'
                             : '手机扫码型验证继续显示图片；滑块、人脸、短信或其他交互验证转到当前设备浏览器。'}
                         </p>
                       </div>
@@ -2866,14 +2715,8 @@ const AccountList: React.FC<AccountListProps> = () => {
                           <div className="flex items-start gap-3">
                             <Chrome className="mt-0.5 h-5 w-5 shrink-0 text-yellow-700" />
                             <div>
-                              <h4 className="font-bold text-gray-900">
-                                {usesEmbeddedCloudBrowser ? '云端 Chrome 登录' : '本机 Chrome 登录窗口'}
-                              </h4>
-                              <p className="mt-1 text-sm leading-6 text-gray-600">
-                                {usesEmbeddedCloudBrowser
-                                  ? '云端 Chrome 画面会持续显示在本页。请用闲鱼 App 扫码，或直接点击、拖动、输入文字和发送按键完成官方验证；账号落库后会话自动退出。'
-                                  : 'Chrome 窗口会在运行服务的这台 Mac 上打开。请在该窗口用闲鱼 App 扫码（或在官方页切换短信 / 密码），并按提示完成滑块、人脸等验证；账号落库并确认后窗口会自动关闭。'}
-                              </p>
+                              <h4 className="font-bold text-gray-900">本机 Chrome 登录窗口</h4>
+                              <p className="mt-1 text-sm leading-6 text-gray-600">Chrome 窗口会在运行服务的这台 Mac 上打开。请在该窗口用闲鱼 App 扫码（或在官方页切换短信 / 密码），并按提示完成滑块、人脸等验证；账号落库并确认后窗口会自动关闭。</p>
                             </div>
                           </div>
                         </div>
@@ -2888,7 +2731,7 @@ const AccountList: React.FC<AccountListProps> = () => {
                           <div className="flex max-h-[360px] min-h-[220px] items-center justify-center overflow-hidden rounded-2xl border border-gray-200 bg-gray-50 p-3">
                             <AuthenticatedImage
                               src={qrVerificationImage || qrCodeUrl}
-                              alt={qrVerificationImage ? `${serverBrowserLabel} 闲鱼验证页面` : `${serverBrowserLabel} 闲鱼二维码`}
+                              alt={qrVerificationImage ? '服务器 Chrome 闲鱼验证页面' : '服务器 Chrome 闲鱼二维码'}
                               className="max-h-[330px] w-full object-contain"
                             />
                           </div>
@@ -2904,29 +2747,27 @@ const AccountList: React.FC<AccountListProps> = () => {
                                 : 'bg-blue-50 text-blue-700'
                         }`}>
                           {qrStatus === 'loading' && <Loader2 className="mr-2 inline h-4 w-4 animate-spin" />}
-                          {qrMessage || `正在准备${serverBrowserLabel}登录会话`}
+                          {qrMessage || '正在准备本机 Chrome 登录会话'}
                         </div>
 
                         <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap">
                           {ACTIVE_BROWSER_QR_VIEW_STATES.has(qrStatus) && (
                             <>
-                              {isLoopbackConsole && (
-                                <button
-                                  type="button"
-                                  onClick={() => void handleShowOfficialBrowser()}
-                                  className="ios-btn-primary inline-flex min-h-11 flex-1 items-center justify-center gap-2 rounded-xl px-4 text-sm font-bold"
-                                >
-                                  <ExternalLink className="h-4 w-4" />
-                                  重新显示 Chrome 窗口
-                                </button>
-                              )}
+                              <button
+                                type="button"
+                                onClick={() => void handleShowOfficialBrowser()}
+                                className="ios-btn-primary inline-flex min-h-11 flex-1 items-center justify-center gap-2 rounded-xl px-4 text-sm font-bold"
+                              >
+                                <ExternalLink className="h-4 w-4" />
+                                重新显示 Chrome 窗口
+                              </button>
                               <button
                                 type="button"
                                 onClick={() => void handleCancelOfficialLogin()}
                                 className="inline-flex min-h-11 items-center justify-center gap-2 rounded-xl border border-red-200 bg-white px-4 text-sm font-bold text-red-600 hover:bg-red-50"
                               >
                                 <X className="h-4 w-4" />
-                                {usesEmbeddedCloudBrowser ? '取消云端扫码' : '取消服务器扫码'}
+                                取消服务器扫码
                               </button>
                             </>
                           )}
@@ -2937,7 +2778,7 @@ const AccountList: React.FC<AccountListProps> = () => {
                               className="ios-btn-primary inline-flex min-h-11 flex-1 items-center justify-center gap-2 rounded-xl px-4 text-sm font-bold"
                             >
                               <RefreshCw className="h-4 w-4" />
-                              {usesEmbeddedCloudBrowser ? '重新发起云端扫码' : '重新发起服务器扫码'}
+                              重新发起服务器扫码
                             </button>
                           )}
                           <button
@@ -2957,11 +2798,9 @@ const AccountList: React.FC<AccountListProps> = () => {
                           <div className="flex items-start gap-3">
                             <Smartphone className="mt-0.5 h-5 w-5 shrink-0 text-blue-700" />
                             <div>
-                              <h4 className="font-bold text-gray-900">{usesEmbeddedCloudBrowser ? '在本页云端 Chrome 完成手机号验证码登录' : canUseServerBrowser ? '在本机 Chrome 窗口完成手机号验证码登录' : '在当前设备浏览器完成手机号验证码登录'}</h4>
+                              <h4 className="font-bold text-gray-900">{canUseServerBrowser ? '在本机 Chrome 窗口完成手机号验证码登录' : '在当前设备浏览器完成手机号验证码登录'}</h4>
                               <p className="mt-1 text-sm leading-6 text-gray-600">
-                                {usesEmbeddedCloudBrowser
-                                  ? '云端 Chrome 官方页面会显示在本页；手机号、验证码、滑块和后续验证都通过下方画面完成。'
-                                  : canUseServerBrowser
+                                {canUseServerBrowser
                                   ? '会在运行服务的这台 Mac 上弹出 Chrome 官方登录页；手机号、验证码、滑块和后续验证都只在该窗口输入。'
                                   : '将在你的 Chrome 或 Edge 打开官方页面；手机号、验证码、滑块和后续验证都只在该页面输入。'}
                               </p>
@@ -2992,7 +2831,7 @@ const AccountList: React.FC<AccountListProps> = () => {
                               : <Smartphone className="h-4 w-4" />}
                             {['processing', 'verification_required'].includes(officialWindowStatus)
                               ? '等待登录完成'
-                              : usesEmbeddedCloudBrowser ? '打开云端 Chrome' : canUseServerBrowser ? '打开本机 Chrome 登录窗口' : '在当前设备浏览器继续'}
+                              : canUseServerBrowser ? '打开本机 Chrome 登录窗口' : '在当前设备浏览器继续'}
                           </button>
                           {['processing', 'verification_required'].includes(officialWindowStatus) && (
                             <button
@@ -3015,7 +2854,7 @@ const AccountList: React.FC<AccountListProps> = () => {
                             <div>
 	                              <h4 className="font-bold text-gray-900">从你的 Chrome 导入</h4>
 	                              <p className="mt-1 text-sm leading-6 text-gray-600">
-	                                扩展读取当前 Chrome 里已登录的闲鱼 Cookie（不必把闲鱼保持为当前标签页），并用五分钟一次性配对发送到监控台。
+	                                扩展只在你点击时读取当前闲鱼登录状态，并使用五分钟一次性配对发送到监控台。
                               </p>
                             </div>
                           </div>
@@ -3104,6 +2943,7 @@ const AccountList: React.FC<AccountListProps> = () => {
                           <li>解压 ZIP，在 chrome://extensions 开启开发者模式并加载已解压扩展。</li>
                           <li>在你的 Chrome 登录闲鱼官网；导入时不必把闲鱼保持为当前标签页。</li>
                           <li>创建配对、复制到扩展，然后点击“导入到咸鱼监控台”。</li>
+                          <li>若消息页出现滑块，完成后扩展会用同一配对自动继续。</li>
                         </ol>
                       </div>
                     )}
@@ -3113,11 +2953,9 @@ const AccountList: React.FC<AccountListProps> = () => {
                         <div className="flex items-start gap-3 rounded-lg border border-emerald-200 bg-emerald-50 p-4">
                           <ShieldCheck className="mt-0.5 h-5 w-5 shrink-0 text-emerald-700" />
                           <div>
-                            <h4 className="font-bold text-gray-900">{usesEmbeddedCloudBrowser ? '在本页云端 Chrome 完成账号密码登录' : canUseServerBrowser ? '在本机 Chrome 窗口完成账号密码登录' : '在当前设备浏览器完成账号密码登录'}</h4>
+                            <h4 className="font-bold text-gray-900">{canUseServerBrowser ? '在本机 Chrome 窗口完成账号密码登录' : '在当前设备浏览器完成账号密码登录'}</h4>
                             <p className="mt-1 text-sm text-gray-600">
-                              {usesEmbeddedCloudBrowser
-                                ? '云端 Chrome 官方页面会显示在本页；账号、密码、滑块和后续验证都通过下方画面完成。登录成功后不会自动保存密码。'
-                                : canUseServerBrowser
+                              {canUseServerBrowser
                                 ? '会在运行服务的这台 Mac 上弹出 Chrome 官方登录页；账号、密码、滑块和人脸验证只在该窗口输入。登录成功后不会自动保存密码。'
                                 : '普通用户的账号、密码、滑块和人脸验证只在你的 Chrome 或 Edge 官方页面输入。登录成功后不会自动保存密码。'}
                             </p>
@@ -3170,7 +3008,7 @@ const AccountList: React.FC<AccountListProps> = () => {
                         )}
                         {passwordStatus === 'verification_required' && (
                           <p className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm font-bold text-amber-800">
-                            {usesEmbeddedCloudBrowser ? '请在本页云端 Chrome 画面完成官方验证。' : canUseServerBrowser ? '请在本机弹出的 Chrome 窗口完成官方验证。' : '请回到当前设备浏览器完成官方验证。'}
+                            {canUseServerBrowser ? '请在本机弹出的 Chrome 窗口完成官方验证。' : '请回到当前设备浏览器完成官方验证。'}
                           </p>
                         )}
                         {(passwordStatus === 'processing' || passwordStatus === 'verification_required') && (
@@ -3191,7 +3029,7 @@ const AccountList: React.FC<AccountListProps> = () => {
                           className="w-full ios-btn-primary px-6 py-3 rounded-xl font-bold flex items-center justify-center gap-2 disabled:opacity-60"
                         >
                           {passwordSubmitting || passwordStatus === 'processing' ? <Loader2 className="w-4 h-4 animate-spin" /> : <Key className="w-4 h-4" />}
-                          {passwordSubmitting || passwordStatus === 'processing' ? '等待登录完成' : usesEmbeddedCloudBrowser ? '打开云端 Chrome' : canUseServerBrowser ? '打开本机 Chrome 登录窗口' : '在当前设备浏览器继续'}
+                          {passwordSubmitting || passwordStatus === 'processing' ? '等待登录完成' : canUseServerBrowser ? '打开本机 Chrome 登录窗口' : '在当前设备浏览器继续'}
                         </button>
                       </form>
                     )}
@@ -3418,114 +3256,6 @@ const AccountList: React.FC<AccountListProps> = () => {
                       <p className="text-xs text-gray-500 mt-1">建议使用 24 小时或更长间隔，减少账号风控压力。</p>
                     </div>
                   )}
-
-                  <div className="border-t border-gray-100 pt-4 space-y-3">
-                    <div className="flex items-center justify-between p-4 bg-indigo-50 rounded-xl">
-                      <div className="pr-3">
-                        <div className="font-bold text-gray-900 flex items-center gap-2">
-                          <Globe className="w-4 h-4 text-indigo-600" />
-                          住宅代理（专属出口 IP）
-                        </div>
-                        <div className="text-xs text-gray-500 mt-1">
-                          为该账号绑定独立住宅 IP，可显著降低云端机房 IP 触发滑块的概率。每个账号建议用不同的出口 IP。
-                        </div>
-                      </div>
-                      <ToggleControl
-                        checked={editForm.proxy_enabled}
-                        onChange={(checked) => setEditForm({ ...editForm, proxy_enabled: checked })}
-                        label="启用住宅代理"
-                      />
-                    </div>
-
-                    {editForm.proxy_enabled && (
-                      <div className="space-y-3">
-                        <div>
-                          <label htmlFor="proxy-server" className="block text-sm font-bold text-gray-700 mb-2">
-                            代理服务器
-                          </label>
-                          <input
-                            id="proxy-server"
-                            type="text"
-                            value={editForm.proxy_server}
-                            onChange={(e) => setEditForm({ ...editForm, proxy_server: e.target.value })}
-                            placeholder="http://host:port（支持 http/https，不支持 socks5）"
-                            className="w-full ios-input px-4 py-3 rounded-xl"
-                          />
-                        </div>
-                        <div className="grid grid-cols-2 gap-3">
-                          <div>
-                            <label htmlFor="proxy-username" className="block text-sm font-bold text-gray-700 mb-2">
-                              账号
-                            </label>
-                            <input
-                              id="proxy-username"
-                              type="text"
-                              autoComplete="off"
-                              value={editForm.proxy_username}
-                              onChange={(e) => setEditForm({ ...editForm, proxy_username: e.target.value })}
-                              placeholder="代理用户名（可选）"
-                              className="w-full ios-input px-4 py-3 rounded-xl"
-                            />
-                          </div>
-                          <div>
-                            <label htmlFor="proxy-password" className="block text-sm font-bold text-gray-700 mb-2">
-                              密码
-                            </label>
-                            <input
-                              id="proxy-password"
-                              type="password"
-                              autoComplete="new-password"
-                              value={editForm.proxy_password}
-                              onChange={(e) => setEditForm({ ...editForm, proxy_password: e.target.value })}
-                              placeholder={proxyPasswordSaved ? '已保存（留空不修改）' : '代理密码（可选）'}
-                              className="w-full ios-input px-4 py-3 rounded-xl"
-                            />
-                          </div>
-                        </div>
-                        <div>
-                          <label htmlFor="proxy-region" className="block text-sm font-bold text-gray-700 mb-2">
-                            归属地备注
-                          </label>
-                          <input
-                            id="proxy-region"
-                            type="text"
-                            value={editForm.proxy_region}
-                            onChange={(e) => setEditForm({ ...editForm, proxy_region: e.target.value })}
-                            placeholder="如：上海·电信（仅用于自查，便于让指纹与归属地对齐）"
-                            className="w-full ios-input px-4 py-3 rounded-xl"
-                          />
-                        </div>
-                        <div className="flex items-center gap-3">
-                          <button
-                            type="button"
-                            onClick={handleTestProxy}
-                            disabled={proxyTesting || !editForm.proxy_server.trim()}
-                            className="min-h-11 rounded-xl bg-indigo-600 px-4 text-sm font-bold text-white flex items-center gap-2 disabled:opacity-40 disabled:cursor-not-allowed"
-                          >
-                            {proxyTesting ? <Loader2 className="w-4 h-4 animate-spin" /> : <RefreshCw className="w-4 h-4" />}
-                            {proxyTesting ? '测试中...' : '保存并测试连通性'}
-                          </button>
-                          {editingAccount.proxy_last_ip && (
-                            <span className="text-xs text-gray-500">
-                              上次出口 IP：{editingAccount.proxy_last_ip}（{editingAccount.proxy_last_status || '未知'}）
-                            </span>
-                          )}
-                        </div>
-                        {proxyTestResult && (
-                          <div
-                            className={`rounded-xl px-4 py-3 text-sm ${proxyTestResult.ok ? 'bg-green-50 text-green-800' : 'bg-red-50 text-red-700'}`}
-                          >
-                            {proxyTestResult.ok
-                              ? `连通正常，出口 IP：${proxyTestResult.ip}`
-                              : `连通失败：${proxyTestResult.error || proxyTestResult.status}`}
-                          </div>
-                        )}
-                        <p className="text-xs text-gray-400">
-                          代理密码加密存储，仅在登录/续期时于服务端解密使用；此处永不回显明文。
-                        </p>
-                      </div>
-                    )}
-                  </div>
                 </div>
               </div>
             </div>
@@ -3634,7 +3364,7 @@ const AccountList: React.FC<AccountListProps> = () => {
                     <p className="text-xs text-gray-500 mt-1">选择后必须点击“测试并应用”；测试失败不会改变当前生效模型。</p>
                   </div>
                   <div className="grid grid-cols-1 gap-2 rounded-xl bg-gray-50 px-3 py-3 text-xs text-gray-600 sm:grid-cols-2">
-                    <div><span className="font-bold text-gray-800">Key 来源：</span>{aiSettings.api_key_source === 'provider' ? '平台配置库' : aiSettings.api_key_source === 'site' ? '主站共享配置' : aiSettings.api_key_source === 'account' ? '旧版账号专属' : aiSettings.api_key_source === 'global' ? '旧版系统全局' : '未配置'} {aiSettings.api_key_masked || ''}</div>
+                    <div><span className="font-bold text-gray-800">Key 来源：</span>{aiSettings.api_key_source === 'provider' ? '平台配置库' : aiSettings.api_key_source === 'account' ? '旧版账号专属' : aiSettings.api_key_source === 'global' ? '旧版系统全局' : '未配置'} {aiSettings.api_key_masked || ''}</div>
                     <div><span className="font-bold text-gray-800">连接状态：</span>{aiProviders.find((item) => item.id === aiSettings.provider_profile_id)?.verification_status === 'verified' ? '已验证' : '待测试'}</div>
                   </div>
                 </div>

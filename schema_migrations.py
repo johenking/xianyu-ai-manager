@@ -2239,9 +2239,7 @@ MIGRATIONS = (*MIGRATIONS, Migration('2026091302', 'support_context_state_v2', _
 
 
 from services.ai_conversation_state import migrate as _ai_conversation_quality_v1
-from services.ai_reply_delivery import migrate as _ai_reply_delivery_v1
 from services.ai_reply_feedback import migrate as _ai_reply_feedback_v1
-from services.settlement import migrate as _settlement_center_v1
 
 
 def _ai_conversation_quality_feedback_v1(cursor: sqlite3.Cursor, db_path: str) -> None:
@@ -2249,13 +2247,6 @@ def _ai_conversation_quality_feedback_v1(cursor: sqlite3.Cursor, db_path: str) -
     # columns were added.  The additive installer repairs those columns too.
     _ai_conversation_quality_v1(cursor, db_path)
     _ai_reply_feedback_v1(cursor, db_path)
-
-
-def _ai_reply_repair_v1(cursor: sqlite3.Cursor, db_path: str) -> None:
-    # 1502 只做追加式升级：先重跑会话状态安装器，修补已经记录 1403 的开发库，
-    # 再安装独立投递恢复账本，不覆盖任何旧业务表内容。
-    _ai_conversation_quality_v1(cursor, db_path)
-    _ai_reply_delivery_v1(cursor, db_path)
 
 
 MIGRATIONS = (
@@ -2268,9 +2259,10 @@ MIGRATIONS = (
     # both additive installers adds pending-generation and conflict-confirmation
     # fields without assuming an earlier migration will execute again.
     Migration('2026091403', 'ai_quality_review_evidence_v2', _ai_conversation_quality_feedback_v1),
-    Migration('2026091501', 'settlement_center_v1', _settlement_center_v1),
-    Migration('2026091502', 'ai_reply_repair_v1', _ai_reply_repair_v1),
 )
+
+from services.settlement import migrate as _settlement_center_v1
+MIGRATIONS = (*MIGRATIONS, Migration('2026091501', 'settlement_center_v1', _settlement_center_v1))
 
 def _settlement_monthly_v1(cursor: sqlite3.Cursor, db_path: str) -> None:
     # 只追加月累计读数与确认依据，不改写历史账单、收款或账号配置。

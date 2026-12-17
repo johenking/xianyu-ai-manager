@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { useRollingOrderWeek } from './useRollingOrderWeek';
 import {
   Bar,
   BarChart,
@@ -172,12 +173,22 @@ const BusinessInsights: React.FC<{
   const requestGeneration = useRef(0);
   const [reloadGeneration, setReloadGeneration] = useState(0);
   const lastForegroundKey = useRef('');
+  const selectionKey = [...visibleCards].sort().join('|');
+  const enabled = useMemo<Record<InsightKey, boolean>>(() => ({
+    timing: selectionKey.split('|').includes('timing'),
+    buyers: selectionKey.split('|').includes('buyer_behavior'),
+    performance: selectionKey.split('|').includes('product_performance'),
+    itemTraffic: selectionKey.split('|').includes('item_traffic'),
+    metricStatus: selectionKey.split('|').includes('item_traffic'),
+  }), [selectionKey]);
+  const rollingWeek = useRollingOrderWeek(enabled.timing, refreshSignal);
+
 
   useEffect(() => {
     if (!range.start_date || !range.end_date) return;
     // 范围切换/手动重试 = 前台加载（显示骨架并清空错误）；
     // 仅 refreshSignal 变化 = 静默跟刷（保留现有内容，失败不打扰）。
-    const foregroundKey = `${range.start_date}|${range.end_date}|${reloadGeneration}`;
+    const foregroundKey = `${range.start_date}|${range.end_date}|${reloadGeneration}|${selectionKey}`;
     const isForeground = lastForegroundKey.current !== foregroundKey;
     lastForegroundKey.current = foregroundKey;
 
@@ -185,13 +196,7 @@ const BusinessInsights: React.FC<{
     requestGeneration.current = generation;
     const controller = new AbortController();
     if (isForeground) {
-      setLoading({
-        timing: true,
-        buyers: true,
-        performance: true,
-        itemTraffic: true,
-        metricStatus: true,
-      });
+      setLoading({ ...enabled });
       setErrors({});
     }
 
@@ -224,14 +229,14 @@ const BusinessInsights: React.FC<{
       }
     };
 
-    void run('timing', setTiming, () => getTrafficAnalytics(range, controller.signal));
-    void run('buyers', setBuyers, () => getBuyerBehaviorAnalytics(range, controller.signal));
-    void run('performance', setPerformance, () => getItemPerformanceAnalytics(range, controller.signal));
-    void run('itemTraffic', setItemTraffic, () => getItemTrafficAnalytics(range, controller.signal));
-    void run('metricStatus', setMetricStatus, () => getItemMetricStatus(controller.signal));
+    if (enabled.timing) void run('timing', setTiming, () => getTrafficAnalytics(range, controller.signal));
+    if (enabled.buyers) void run('buyers', setBuyers, () => getBuyerBehaviorAnalytics(range, controller.signal));
+    if (enabled.performance) void run('performance', setPerformance, () => getItemPerformanceAnalytics(range, controller.signal));
+    if (enabled.itemTraffic) void run('itemTraffic', setItemTraffic, () => getItemTrafficAnalytics(range, controller.signal));
+    if (enabled.metricStatus) void run('metricStatus', setMetricStatus, () => getItemMetricStatus(controller.signal));
 
     return () => controller.abort();
-  }, [range, refreshSignal, reloadGeneration]);
+  }, [range, refreshSignal, reloadGeneration, enabled, selectionKey]);
 
   const hourlyData = useMemo(() => {
     const byHour = new Map<number, TrafficAnalytics['hourly'][number]>();
@@ -245,21 +250,6 @@ const BusinessInsights: React.FC<{
     });
   }, [timing]);
 
-  const dailyData = useMemo(() => {
-    const byDate = new Map<string, NonNullable<TrafficAnalytics['daily']>[number]>(
-      (timing?.daily ?? []).map((entry) => [entry.date, entry]),
-    );
-    const end = range.end_date ? new Date(`${range.end_date}T12:00:00Z`) : new Date();
-    const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).format(new Date());
-    return Array.from({ length: 7 }, (_, index) => {
-      const date = new Date(end.getTime() - (6 - index) * 86_400_000).toISOString().slice(0, 10);
-      const entry = byDate.get(date);
-      return {
-        label: `${date.slice(5)}${date === today ? ' · 进行中' : ''}`,
-        raw: entry?.order_count || 0,
-      };
-    });
-  }, [range.end_date, timing]);
 
   const itemTrafficWindows = useMemo(() => {
     return (itemTraffic?.observation_windows ?? []).map((entry) => ({
@@ -282,7 +272,6 @@ const BusinessInsights: React.FC<{
   ), [performance]);
 
   const coverage = timing?.coverage;
-  const hasTiming = (coverage?.with_ordered_at || 0) > 0;
   const timingCoverageShort = Boolean(
     coverage && coverage.total_orders > 0 && coverage.with_ordered_at < coverage.total_orders,
   );
@@ -298,10 +287,8 @@ const BusinessInsights: React.FC<{
   const hasItemTraffic = (itemTraffic?.snapshot_count || 0) > 0;
   const metricAdapterUnavailable = metricStatus?.adapter_available === false;
 
-  const allAnalyticsLoading = loading.timing
-    && loading.buyers
-    && loading.performance
-    && loading.itemTraffic;
+  const activeKeys = (Object.keys(enabled) as InsightKey[]).filter((key) => enabled[key] && key !== 'metricStatus');
+  const allAnalyticsLoading = activeKeys.length > 0 && activeKeys.every((key) => loading[key]);
 
   if (allAnalyticsLoading) {
     return (
@@ -311,16 +298,13 @@ const BusinessInsights: React.FC<{
     );
   }
 
-  const allAnalyticsFailed = Boolean(
-    !Object.values(loading).some(Boolean)
-      && errors.timing && errors.buyers && errors.performance && errors.itemTraffic,
-  );
+  const allAnalyticsFailed = activeKeys.length > 0 && activeKeys.every((key) => !loading[key] && errors[key]);
 
   if (allAnalyticsFailed) {
     return (
       <div className={`${PANEL_CLASS} flex flex-col items-center justify-center gap-3 py-14 text-center`}>
         <AlertCircle className="h-8 w-8 text-red-500" />
-        <p className="text-sm text-gray-500">{errors.timing}</p>
+        <p className="text-sm text-gray-500">{errors[activeKeys[0]]}</p>
         <button type="button" onClick={() => setReloadGeneration((value) => value + 1)} className="inline-flex min-h-11 items-center gap-2 rounded-lg bg-gray-900 px-4 py-2 text-sm font-bold text-white">
           <RefreshCw className="h-4 w-4" />重试
         </button>
@@ -338,6 +322,10 @@ const BusinessInsights: React.FC<{
           badge="订单时间快照"
           sub="按平台订单时间快照统计的时段规律（东八区）"
         />
+
+        {!loading.timing && !errors.timing && timing?.coverage.with_ordered_at === 0 && (
+          <p className="mb-4 text-sm text-gray-500">暂无带订单时间的订单</p>
+        )}
 
         {timingCoverageShort && (
           <div className="mb-4">
@@ -367,11 +355,6 @@ const BusinessInsights: React.FC<{
           <SectionLoading />
         ) : errors.timing ? (
           <SectionError message={errors.timing} />
-        ) : !hasTiming ? (
-          <div className="flex h-52 flex-col items-center justify-center text-gray-400">
-            <Clock className="mb-3 h-12 w-12 opacity-20" />
-            <p className="font-medium">暂无带订单时间的订单</p>
-          </div>
         ) : (
           <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
             <div>
@@ -380,10 +363,22 @@ const BusinessInsights: React.FC<{
                 <PeakBarChart data={hourlyData} interval={2} />
               </div>
             </div>
-            <div>
-              <p className="mb-3 text-xs font-bold text-gray-500">近 7 天每日订单</p>
+            <div data-testid="rolling-seven-day-orders" data-start-date={rollingWeek.window.start_date} data-end-date={rollingWeek.window.end_date}>
+              <p className="mb-1 text-xs font-bold text-gray-500">近 7 天每日订单</p>
+              <p className="mb-3 text-xs text-gray-400">{rollingWeek.window.start_date} — {rollingWeek.window.end_date} · 含今天，今天为第 7 天</p>
+              {rollingWeek.error && <div role="status" className="mb-2 text-xs text-amber-700">
+                {rollingWeek.days ? '更新延迟，保留最近一次核验数据。' : rollingWeek.error}
+                <button type="button" onClick={rollingWeek.retry} className="ml-2 min-h-11 underline">重试七日订单</button>
+              </div>}
+              {rollingWeek.coverage && rollingWeek.coverage.with_ordered_at < rollingWeek.coverage.total_orders && <p className="mb-2 text-xs text-amber-700">
+                七日图已计入 {rollingWeek.coverage.with_ordered_at}/{rollingWeek.coverage.total_orders} 笔；缺少平台订单时间的记录未计入。
+              </p>}
               <div className="h-[230px]">
-                <PeakBarChart data={dailyData} />
+                {rollingWeek.loading && !rollingWeek.days ? <SectionLoading /> : rollingWeek.days ? <>
+                  <PeakBarChart data={rollingWeek.days} />
+                  <table className="sr-only" aria-label="近七天每日订单数据"><tbody>{rollingWeek.days.map((day) =>
+                    <tr key={day.date}><th scope="row">{day.date}</th><td>{day.raw}</td></tr>)}</tbody></table>
+                </> : <p className="py-12 text-center text-sm text-gray-400">暂未读取到完整七日数据</p>}
               </div>
             </div>
           </div>

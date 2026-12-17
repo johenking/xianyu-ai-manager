@@ -29,9 +29,6 @@ from services.ai_conversation_state import (
     AIConversationStateService,
     quality_mode as conversation_quality_mode,
 )
-from services.ai_reply_policy import (
-    amount_purpose, remove_unnecessary_requests, repair_enabled, requested_field, unnecessary_requests,
-)
 from services.ai_turn_budget import (
     AITurnAbort,
     AITurnBudgetController,
@@ -2031,63 +2028,28 @@ pricing是包含label、amount、text的数组；faqs是包含question、answer�
         }
 
     @staticmethod
-    def _conversation_reply_policy(quota_repair: bool = False) -> str:
+    def _conversation_reply_policy() -> str:
         """Use conversational evidence instead of a transaction-stage script."""
-        if not quota_repair:
-            return (
-                '本轮回复方法：先理解买家现在的问题，并把本轮新陈述与已有会话信息一起使用，再决定还缺什么。\n'
-                '- 每次追问都必须是解决当前问题所必需的。买家仅提供邀请页奖励、咨询资格或购买方式时，'
-                '承接信息并回答售前问题，不主动启动余额到账排查。只有买家正在报告相应异常时，才进入该问题的排查。\n'
-                '- 买家本轮或前文已说明做完操作，就直接检查下一项缺失信息；不要重新引导购买、付款、'
-                '从头重走流程或再问一遍已确认的问题。买家自述完成不代表平台已经核验完成。\n'
-                '- 本地没有查到订单只表示订单数据不足，不能推断买家没有购买、没有付款或没有做操作。'
-                '只有确实在问某笔订单状态时才说明查单结果；商品用法和异常排查不需要先取得订单号。\n'
-                '- 已确认某页有多少额度，不代表另一种额度也有；邀请页赠送额度、实际点数余额、周期额度分别使用。'
-                '已知的页面信息直接沿用，只询问尚缺的另一项；问题尚未解决不代表先前操作没完成。\n'
-                '- “在哪里看”“这个”“0”“有”等短句，应结合上一条已发送问题、正在核对的页面和上下文解释。'
-                '位置指引只使用当前商品已发布知识中的准确路径；历史AI回复与已发布知识冲突时纠正历史说法，'
-                '缺少可靠路径时明确询问页面，不编造入口。\n'
-                '- 同一句含操作进度、位置和异常时完整承接，不因命中一个关键词丢掉其余信息。'
-                '用必要长度说明具体下一步，不只说“已记住”“继续帮你核对”。\n'
-                '- 排查还需要买家补充信息时，明确问当前缺失的信息。例如已完成流程而余额未知，'
-                '给已发布知识中的查看入口，并问当前余额显示多少；不要只说“若为0请发截图”而遗漏待核对的数值。'
-                '买家插问位置，回答位置后继续保留这一待确认事项；已回答的数值不要再问。\n'
-                '- 买家说奖励未到账、没增加或还没有，不等于实际余额为0；只有买家明确提供0或余额页可见证据才能如此表述。'
-                '没有账号类型事实时，不因邀请页有奖励就宣布已满足全部资格。\n'
-                '- 买家重复表示按指引操作仍未解决，不原样重复上轮指引；说明下一项缺失的核对信息，'
-                '必要时说明需卖家进一步核对，但没有后台执行证据不得称已提交人工。\n'
-                '- 价格未知时说明售价未提供；涉及点数数值的问题，如商品知识明确列出相应等值，可一并解释，'
-                '始终把售价与点数等值区分。\n'
-                '- 平台发货、邀请发送、邀请接受、兑换和奖励到账分别需要证据，不相互推导；不执行退款或补发。'
-            )
         return (
             '本轮回复方法：先理解买家现在的问题，并把本轮新陈述与已有会话信息一起使用，再决定还缺什么。\n'
             '- 每次追问都必须是解决当前问题所必需的。买家仅提供邀请页奖励、咨询资格或购买方式时，'
             '承接信息并回答售前问题，不主动启动余额到账排查。只有买家正在报告相应异常时，才进入该问题的排查。\n'
-            '- 买家只是询问邀请赠送、实际余额、周期/周额度之间的关系、区别或使用顺序时，回答该规则即可；'
-            '即使句中顺带提到某一维度“没了/用完了”，没有明确问异常原因也不要追加页面状态、数值或另一维度的诊断问题。\n'
-            + ('- 普通资格咨询、购买引导只需要知道有没有对应额度。买家说“有”“有的”“有但不知道多少”，'
-            '已满足这项信息要求：直接回答当前问题、推进下一步，不追问具体数值、档位，也不为确认数值要求截图。'
-            'amount为空不是遗漏；买家主动给出数字可以记录。只有买家要求等值计算、核对数量差额时才收集必要数值。\n' if quota_repair else '') +
             '- 买家本轮或前文已说明做完操作，就直接检查下一项缺失信息；不要重新引导购买、付款、'
             '从头重走流程或再问一遍已确认的问题。买家自述完成不代表平台已经核验完成。\n'
             '- 本地没有查到订单只表示订单数据不足，不能推断买家没有购买、没有付款或没有做操作。'
             '只有确实在问某笔订单状态时才说明查单结果；商品用法和异常排查不需要先取得订单号。\n'
-            '- 已确认某页有额度，不代表另一种额度也有；邀请页赠送额度、实际点数余额、周期额度分别使用。'
-            '已知的页面信息直接沿用，不因为另一维度或数值为空就自动追问；问题尚未解决不代表先前操作没完成。\n'
+            '- 已确认某页有多少额度，不代表另一种额度也有；邀请页赠送额度、实际点数余额、周期额度分别使用。'
+            '已知的页面信息直接沿用，只询问尚缺的另一项；问题尚未解决不代表先前操作没完成。\n'
             '- “在哪里看”“这个”“0”“有”等短句，应结合上一条已发送问题、正在核对的页面和上下文解释。'
             '位置指引只使用当前商品已发布知识中的准确路径；历史AI回复与已发布知识冲突时纠正历史说法，'
             '缺少可靠路径时明确询问页面，不编造入口。\n'
             '- 同一句含操作进度、位置和异常时完整承接，不因命中一个关键词丢掉其余信息。'
             '用必要长度说明具体下一步，不只说“已记住”“继续帮你核对”。\n'
-            + '- 排查还需要补充信息时，只问能决定下一步的事项。例如确认是否到账足够时只问到账情况，'
-            '不要强制索取余额数字；确实在核对差额时才问缺少的数值。买家插问位置先回答位置，'
-            '必要的数值问题可保留；已回答的有无、数值或已完成步骤不重复询问。\n' +
+            '- 排查还需要买家补充信息时，明确问当前缺失的信息。例如已完成流程而余额未知，'
+            '给已发布知识中的查看入口，并问当前余额显示多少；不要只说“若为0请发截图”而遗漏待核对的数值。'
+            '买家插问位置，回答位置后继续保留这一待确认事项；已回答的数值不要再问。\n'
             '- 买家说奖励未到账、没增加或还没有，不等于实际余额为0；只有买家明确提供0或余额页可见证据才能如此表述。'
             '没有账号类型事实时，不因邀请页有奖励就宣布已满足全部资格。\n'
-            '- “账号实际点数余额有/非0”只证明当前账面余额存在，不证明这一次邀请奖励已经到账或增加。'
-            '买家正在反馈本笔奖励未到账时，除非本轮明确说本笔已到账/已增加，或存在可比较的增长证据，'
-            '不能把余额存在当作问题已经解决；确实要核对本笔差额时才询问必要数值。\n'
             '- 买家重复表示按指引操作仍未解决，不原样重复上轮指引；说明下一项缺失的核对信息，'
             '必要时说明需卖家进一步核对，但没有后台执行证据不得称已提交人工。\n'
             '- 价格未知时说明售价未提供；涉及点数数值的问题，如商品知识明确列出相应等值，可一并解释，'
@@ -2096,25 +2058,8 @@ pricing是包含label、amount、text的数组；faqs是包含question、answer�
         )
 
     @staticmethod
-    def _quality_output_instruction(event_id: str = '', image_count: int = 0, quota_repair: bool = False) -> str:
+    def _quality_output_instruction(event_id: str = '', image_count: int = 0) -> str:
         normalized_event = json.dumps(str(event_id or ''), ensure_ascii=False)
-        request_contract = (
-            '{"fact_kind":"invite_reward|actual_balance|periodic_quota",'
-            '"requested_field":"presence|amount",'
-            '"quote":"reply中实际要求买家提供这项信息的逐字片段"}；否则为null。'
-            'next_request只表示下一步要核对的信息，不表示该事实已确认；quote必须包含该额度维度的明确名称，'
-            '不能写未发给买家的问题，也不能重复询问已有且适用的事实。'
-            'presence表示只确认有无，amount仅用于买家要求的等值计算或数量差额核对。'
-            '“有”可以满足presence而无需amount；普通咨询不收集amount，不强要截图。'
-            '确有必要询问数值时写清页面对象，不要求买家从250/500/1000三个示例中选择。'
-            if quota_repair else
-            '{"fact_kind":"invite_reward|actual_balance|periodic_quota",'
-            '"quote":"reply中实际要求买家提供这项信息的逐字片段"}；否则为null。'
-            'next_request只表示下一步要核对的信息，不表示该事实已确认；quote必须包含该额度维度的明确名称，'
-            '不能写未发给买家的问题，也不能重复询问已有且适用的事实。'
-            '询问数值时直接写“邀请页面显示多少赠送额度？”或相应实际余额/周期额度问题，'
-            '不要省略页面对象，也不要要求买家从250/500/1000三个示例中选择；其他数值包括0同样可能。'
-        )
         return (
             '会话质量模式：只输出一个JSON对象，不要Markdown。格式：'
             '{"reply":"给买家的正常回复","updates":['
@@ -2123,7 +2068,12 @@ pricing是包含label、amount、text的数组；faqs是包含question、answer�
             '"value":{"status":"has|none|observed"}}],'
             '"next_request":null}。'
             '若本轮reply确实要求买家查看或提供某种额度信息，next_request写'
-            + request_contract +
+            '{"fact_kind":"invite_reward|actual_balance|periodic_quota",'
+            '"quote":"reply中实际要求买家提供这项信息的逐字片段"}；否则为null。'
+            'next_request只表示下一步要核对的信息，不表示该事实已确认；quote必须包含该额度维度的明确名称，'
+            '不能写未发给买家的问题，也不能重复询问已有且适用的事实。'
+            '询问数值时直接写“邀请页面显示多少赠送额度？”或相应实际余额/周期额度问题，'
+            '不要省略页面对象，也不要要求买家从250/500/1000三个示例中选择；其他数值包括0同样可能。'
             'updates只记录本轮买家已经明确表达、且可由本轮事件验证的状态，可同时有多条；'
             '“有”“0”等可依同会话已发送前问的明确维度解释，quote仍引用本轮原话；'
             '疑问句、没有上下文依据的猜测、商品知识都不得写入。'
@@ -2175,9 +2125,7 @@ pricing是包含label、amount、text的数组；faqs是包含question、answer�
         return reply, [value for value in updates[:12] if isinstance(value, dict)] if isinstance(updates, list) else []
 
     @staticmethod
-    def _decode_quality_next_request(
-        raw: Any, reply: str, quota_repair: bool = False,
-    ) -> Optional[Dict[str, str]]:
+    def _decode_quality_next_request(raw: Any, reply: str) -> Optional[Dict[str, str]]:
         """Keep an optional semantic request grounded in the actual final reply."""
         candidate = str(raw or '').strip()
         if len(candidate) > 64000:
@@ -2204,13 +2152,7 @@ pricing是包含label、amount、text的数组；faqs是包含question、answer�
         if not (AIConversationStateService._looks_like_question(quote)
                 or re.search(r'(?:^|[，。！？；,\n])\s*(?:请|麻烦|劳驾|烦请|告诉我|看一下|查看|确认|发.{0,8}截图|把.{1,24}告诉我)', quote)):
             return None
-        result = {'fact_kind': kind, 'quote': quote}
-        if quota_repair:
-            field = requested_field(quote)
-            if field not in {'presence', 'amount'}:
-                return None
-            result['requested_field'] = field
-        return result
+        return {'fact_kind': kind, 'quote': quote}
 
     @staticmethod
     def _quality_image_contract_complete(updates: List[Dict], image_count: int, event_id: str) -> bool:
@@ -2245,8 +2187,7 @@ pricing是包含label、amount、text的数组；faqs是包含question、answer�
                                     audit_mode: str = 'full',
                                     structured_updates: bool = False,
                                     structured_event_id: str = '',
-                                    structured_image_count: int = 0,
-                                    quota_repair: bool = False) -> Dict:
+                                    structured_image_count: int = 0) -> Dict:
         """生成回复并审计适用规则；发现违反时最多重答一次。
 
         audit_mode='local' 时低风险意图先走本地价格守护，仅可疑才升级 LLM 审计。
@@ -2263,7 +2204,7 @@ pricing是包含label、amount、text的数组；faqs是包含question、answer�
                 **guarded_messages[0],
                 'content': (
                     f"{guarded_messages[0].get('content', '')}\n\n"
-                    f"{self._quality_output_instruction(structured_event_id, structured_image_count, quota_repair)}"
+                    f"{self._quality_output_instruction(structured_event_id, structured_image_count)}"
                 ),
             }
         if price_rules and guarded_messages:
@@ -2329,7 +2270,7 @@ pricing是包含label、amount、text的数组；faqs是包含question、answer�
                     **retry_messages[0],
                     'content': (
                         f"{retry_messages[0].get('content', '')}\n\n"
-                        f"{self._quality_output_instruction(structured_event_id, structured_image_count, quota_repair)}"
+                        f"{self._quality_output_instruction(structured_event_id, structured_image_count)}"
                     ),
                 }
             if price_rules and retry_messages:
@@ -2378,9 +2319,7 @@ pricing是包含label、amount、text的数组；faqs是包含question、answer�
             'quality_contract_errors': ([] if not structured_updates or self._quality_image_contract_complete(
                 structured_fact_updates, structured_image_count, structured_event_id,
             ) else ['image_observation_missing']),
-            'next_request': self._decode_quality_next_request(
-                raw_reply, reply, quota_repair=quota_repair,
-            ) if structured_updates else None,
+            'next_request': self._decode_quality_next_request(raw_reply, reply) if structured_updates else None,
             'audit': audit,
             'regenerated': regenerated,
             'guarded_by_rule': False,
@@ -2996,7 +2935,6 @@ pricing是包含label、amount、text的数组；faqs是包含question、answer�
                     cookie_id, item_id, item_info, intent, use_draft=False
                 )
                 system_prompt = reply_context['system_prompt']
-                diagnosis_session = {}
                 process_stage = self._load_support_process_stage(
                     chat_id, cookie_id, item_id, user_id,
                 )
@@ -3124,7 +3062,6 @@ pricing是包含label、amount、text的数组；faqs是包含question、answer�
         v1 路径忽略它，保证开关 off 时 prompt 逐字不变。
         """
         quality_active = self._conversation_quality_active(cookie_id, shadow)
-        quota_repair = quality_active and repair_enabled(cookie_id, db_manager)
         if not shadow and not self.order_aware_enabled() and not quality_active:
             # 订单感知开关未打开时保持 legacy 生产行为不变。
             return self._generate_reply_legacy(
@@ -3449,17 +3386,6 @@ pricing是包含label、amount、text的数组；faqs是包含question、answer�
                         )
                         process_stage = str(diagnosis_session.get('diagnosis_stage') or '')
                         system_prompt += '\n\n' + AIConversationStateService.diagnosis_prompt_block(diagnosis_session)
-                        if quota_repair:
-                            repair_evidence = diagnosis_session.get('diagnosis_evidence')
-                            if (isinstance(repair_evidence, dict)
-                                    and repair_evidence.get('issue_persists_event_id')
-                                    and not repair_evidence.get('issue_resolved_event_id')):
-                                system_prompt += (
-                                    '\n\n额度修复事实约束：买家此前已明确反馈当前问题仍未解决。'
-                                    '后续只说“实际余额有/非0”只能证明账面存在余额，不能据此宣称本次奖励已到账或增长；'
-                                    '只有买家本轮明确说本笔已到账/增加，或有可比较的增长证据，才能把该未到账诉求视为解决。'
-                                    '若买家只是确认余额存在，不强制收集具体数字；只有核对本笔差额时才问必要数值。'
-                                )
                     except Exception:
                         process_stage = ''
                 else:
@@ -3511,7 +3437,7 @@ pricing是包含label、amount、text的数组；faqs是包含question、answer�
                             return reply
                 trade_stage = self.resolve_trade_stage(effective_scope, order_summary)
                 metric_stage = trade_stage or ''
-                stage_directive = (self._conversation_reply_policy(quota_repair=quota_repair) if quality_active else
+                stage_directive = (self._conversation_reply_policy() if quality_active else
                     self._stage_directive_v2(trade_stage) if prompt_v2 else self._stage_directive(trade_stage))
                 if stage_directive:
                     system_prompt = f"{system_prompt}\n\n{stage_directive}"
@@ -3608,7 +3534,6 @@ pricing是包含label、amount、text的数组；faqs是包含question、answer�
                     structured_updates=quality_active,
                     structured_event_id=event_id or '',
                     structured_image_count=len(image_parts),
-                    quota_repair=quota_repair,
                 )
                 reply = checked['reply']
                 if quality_active and event_id:
@@ -3630,54 +3555,6 @@ pricing是包含label、amount、text的数组；faqs是包含question、answer�
                         logger.debug(
                             f"结构化事实写入失败: error_type={type(exc).__name__}"
                         )
-                if quota_repair and event_id:
-                    # 用已通过主体、来源和代次校验的事实审查实际回复；未填 next_request 也不能绕过。
-                    facts_after_update = self._structured_fact_snapshot(chat_id, cookie_id, item_id, user_id)
-                    bad_requests = unnecessary_requests(
-                        reply, message=message, facts=facts_after_update,
-                        pending=diagnosis_session, next_request=checked.get('next_request'),
-                    )
-                    if bad_requests:
-                        metric_quota_reask_blocked = True
-                        remaining = self._model_call_budget_remaining()
-                        if remaining is None or remaining > 0:
-                            correction_messages = [dict(value) for value in messages]
-                            correction_messages[0]['content'] += (
-                                '\n本轮已有足够的额度信息。请直接回答买家当前问题并给出适用的下一步，'
-                                '取消不必要的有无/数值/截图追问，不补造其他资格、购买或到账事实。'
-                                + AIConversationStateService.prompt_block(facts_after_update)
-                            )
-                            try:
-                                corrected = self.generate_rule_checked_reply(
-                                    settings, cookie_id, correction_messages, message,
-                                    reply_context['rule_context']['applied_rules'],
-                                    reply_context['knowledge_text'], max_tokens, 0.3,
-                                    audit_mode='local', structured_updates=True,
-                                    structured_event_id=event_id,
-                                    structured_image_count=len(image_parts),
-                                    quota_repair=True,
-                                )
-                                price_rules = [rule for rule in reply_context['rule_context']['applied_rules']
-                                               if self._is_price_rule(rule)]
-                                if self._local_rule_audit(corrected['reply'], price_rules, price_rules) is not None:
-                                    checked, reply = corrected, corrected['reply']
-                            except Exception as exc:
-                                logger.warning('额度追问修正未完成: error_type={}', type(exc).__name__)
-                        bad_requests = unnecessary_requests(
-                            reply, message=message, facts=facts_after_update,
-                            pending=diagnosis_session, next_request=checked.get('next_request'),
-                        )
-                        if bad_requests:
-                            reply = remove_unnecessary_requests(reply, bad_requests)
-                            checked['next_request'] = None
-                            metric_quota_reask_after_retry = True
-                        metric_reply_reason = 'unnecessary_quota_request_blocked'
-                        checked['quota_request_guarded'] = True
-                    if (checked.get('next_request')
-                            and checked['next_request'].get('requested_field') == 'amount'):
-                        purpose = amount_purpose(message, diagnosis_session)
-                        if purpose:
-                            checked['next_request']['purpose'] = purpose
                 if checked['regenerated']:
                     logger.info(f"规则审计触发一次重答 ({account_ref}, {item_ref})")
                 if quota_memory_active and buyer_facts.get('quota_status') == 'has' and self._quota_reask(reply):
@@ -3718,7 +3595,6 @@ pricing是包含label、amount、text的数组；faqs是包含question、answer�
                         'knowledge_source': str(reply_context.get('knowledge_source') or 'none'),
                         'next_request': checked.get('next_request') if quality_active else None,
                         'quality_contract_errors': checked.get('quality_contract_errors') or [],
-                        'quota_request_guarded': bool(checked.get('quota_request_guarded')),
                     })
                     self._save_conversation_record(
                         chat_id, cookie_id, user_id, item_id, "assistant", reply, intent,
@@ -3760,15 +3636,14 @@ pricing是包含label、amount、text的数组；faqs是包含question、answer�
             finally:
                 self._clear_model_call_limit()
 
-    def _run_generate_reply_turn(self, lease, worker_slot: AITurnWorkerSlot,
-                                 kwargs: Dict[str, Any]) -> Optional[str]:
+    def _run_generate_reply_turn(self, lease, worker_slot: AITurnWorkerSlot, generate):
         """Worker boundary: keep capacity occupied until the real thread exits."""
         if not worker_slot.mark_started():
             return None
         try:
             with bind_ai_turn(lease):
                 lease.checkpoint('worker_start')
-                result = self.generate_reply(**kwargs)
+                result = generate()
                 lease.checkpoint('worker_complete')
                 return result
         except AITurnAbort:
@@ -3799,19 +3674,7 @@ pricing是包含label、amount、text的数组；faqs是包含question、answer�
                                    event_id: Optional[str] = None,
                                    reply_to_id: Optional[str] = None,
                                    metadata: Optional[Dict[str, Any]] = None) -> Optional[str]:
-        """Run one reply turn with bounded queue, worker capacity and total deadline.
-
-        The total budget starts before capacity admission.  A timed-out coroutine
-        revokes the cooperative worker lease but does *not* release its active
-        slot early; the slot is released only when the underlying thread exits.
-        """
-        import asyncio as _asyncio
-
-        controller = self._turn_budget_controller
-        lease = controller.new_lease()
-        admitted = False
-        worker_task = None
-        worker_slot = None
+        """Run one reply turn with bounded queue, worker capacity and total deadline."""
         kwargs = {
             'message': message,
             'item_info': item_info,
@@ -3831,7 +3694,17 @@ pricing是包含label、amount、text的数组；faqs是包含question、answer�
             'reply_to_id': reply_to_id,
             'metadata': metadata,
         }
+        return await self._run_reply_turn_async(lambda: self.generate_reply(**kwargs))
 
+    async def _run_reply_turn_async(self, generate, *, propagate_errors=False):
+        # 共用原有队列与总时限；超时后工作线程退出前仍占用名额。
+        import asyncio as _asyncio
+
+        controller = self._turn_budget_controller
+        lease = controller.new_lease()
+        admitted = False
+        worker_task = None
+        worker_slot = None
         try:
             try:
                 admitted = await controller.acquire(lease)
@@ -3865,7 +3738,7 @@ pricing是包含label、amount、text的数组；faqs是包含question、answer�
 
             worker_slot = AITurnWorkerSlot(controller, lease)
             worker_task = _asyncio.create_task(
-                _asyncio.to_thread(self._run_generate_reply_turn, lease, worker_slot, kwargs)
+                _asyncio.to_thread(self._run_generate_reply_turn, lease, worker_slot, generate)
             )
             worker_task.add_done_callback(
                 lambda task: self._consume_generate_reply_task(task, worker_slot)
@@ -3909,6 +3782,8 @@ pricing是包含label、amount、text的数组；faqs是包含question、answer�
             raise
         except Exception as e:
             lease.revoke(f'worker_error:{type(e).__name__}')
+            if propagate_errors:
+                raise
             logger.error(f"异步生成回复失败: error_type={type(e).__name__}")
             return None
         finally:

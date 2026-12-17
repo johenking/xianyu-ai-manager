@@ -33,13 +33,8 @@ import {
   showOfficialLoginBrowser,
   updateAccountAutoRate,
   updateAccountCookieRefreshSettings,
-  updateAccountProxy,
-  testAccountProxy,
   getAccountAISettings,
   getAIProviders,
-  getAutoReplyDiagnostics,
-  testAIProvider,
-  updateAccountAISettings,
   getAiReplyStrategies,
   updateAiReplyStrategies,
 } from '../services/api';
@@ -77,8 +72,6 @@ vi.mock('../services/api', () => ({
   updateAccountCookie: vi.fn(),
   updateAccountLoginInfo: vi.fn(),
   updateAccountCookieRefreshSettings: vi.fn(),
-  updateAccountProxy: vi.fn(),
-  testAccountProxy: vi.fn(),
   updateAccountAISettings: vi.fn(),
   getAllAISettings: vi.fn(),
   getAccountAISettings: vi.fn(),
@@ -93,14 +86,14 @@ vi.mock('../services/api', () => ({
   updateAiReplyStrategies: vi.fn(),
 }));
 
-// canUseServerBrowser 由 window.location 决定：回环弹本机窗口，正式控制台域名
-// （xianyu.cxywjx.top）显示云端嵌入画面。jsdom 默认 hostname 是 localhost（回环）；
+// canUseServerBrowser 由 window.location 决定：回环与正式控制台域名（xianyu.cxywjx.top）
+// 都视为“本机”，isAdmin 已无效果。jsdom 默认 hostname 是 localhost（回环）；
 // 构造“远程用户”场景必须改写 location 为陌生域名，afterEach 用 vi.unstubAllGlobals() 恢复。
 const stubRemoteConsoleHostname = (hostname = 'remote.example.com') => {
   vi.stubGlobal('location', { ...window.location, hostname, host: hostname });
 };
 
-// 正式控制台域名场景：使用服务端 Chrome，但画面只在当前网页内显示。
+// 正式控制台域名场景：Host 是公网域名但服务与用户都在本机。
 const stubOfficialConsoleHostname = () => {
   vi.stubGlobal('location', { ...window.location, hostname: 'xianyu.cxywjx.top', host: 'xianyu.cxywjx.top' });
 };
@@ -123,7 +116,7 @@ describe('AccountList session verification UI', () => {
         ? {
           deviceId: 'device_fixture_1234',
           browserFamily: 'chrome',
-          extensionVersion: '1.2.4',
+          extensionVersion: '1.2.1',
           protocolVersion: 1,
           signingPublicJwk: { kty: 'EC', crv: 'P-256', x: 'fixture-x', y: 'fixture-y' },
           encryptionPublicJwk: { kty: 'EC', crv: 'P-256', x: 'fixture-ex', y: 'fixture-ey' },
@@ -410,7 +403,7 @@ describe('AccountList session verification UI', () => {
     render(<AccountList />);
 
     await screen.findByText('可自动续期 · 定时关闭');
-    expect(screen.getAllByTitle('通知绑定设备续期').length).toBeGreaterThan(0);
+    expect(screen.getAllByTitle('立即刷新 Cookie').length).toBeGreaterThan(0);
 
     const accountCard = screen.getByRole('heading', { name: '验证账号' }).closest('.ios-card');
     expect(accountCard).not.toBeNull();
@@ -427,77 +420,6 @@ describe('AccountList session verification UI', () => {
         cookie_refresh_interval_minutes: 360,
       });
     });
-  });
-
-  it('saves a per-account residential proxy from the edit modal', async () => {
-    vi.mocked(updateAccountProxy).mockResolvedValue({
-      success: true,
-      message: '代理配置已保存',
-      data: {
-        proxy_enabled: true,
-        proxy_server: 'http://gw:1000',
-        proxy_username: 'u1',
-        proxy_password_set: true,
-        proxy_region: '上海',
-        proxy_last_ip: '',
-        proxy_last_status: '',
-        proxy_last_check_at: null,
-      },
-    });
-
-    render(<AccountList />);
-    const accountCard = (await screen.findByRole('heading', { name: '验证账号' })).closest('.ios-card');
-    expect(accountCard).not.toBeNull();
-    fireEvent.click(within(accountCard as HTMLElement).getByTitle('编辑账号'));
-
-    fireEvent.click(await screen.findByLabelText('启用住宅代理'));
-    fireEvent.change(screen.getByLabelText('代理服务器'), { target: { value: 'http://gw:1000' } });
-    fireEvent.change(screen.getByLabelText('账号'), { target: { value: 'u1' } });
-    fireEvent.change(screen.getByLabelText('密码'), { target: { value: 'secret' } });
-    fireEvent.click(screen.getByRole('button', { name: '保存' }));
-
-    await waitFor(() => {
-      expect(updateAccountProxy).toHaveBeenCalledWith('account-1', {
-        proxy_enabled: true,
-        proxy_server: 'http://gw:1000',
-        proxy_username: 'u1',
-        proxy_password: 'secret',
-        proxy_region: '',
-      });
-    });
-  });
-
-  it('tests proxy connectivity and shows the egress IP', async () => {
-    vi.mocked(updateAccountProxy).mockResolvedValue({
-      success: true,
-      message: '代理配置已保存',
-      data: {
-        proxy_enabled: true,
-        proxy_server: 'http://gw:1000',
-        proxy_username: '',
-        proxy_password_set: false,
-        proxy_region: '',
-        proxy_last_ip: '',
-        proxy_last_status: '',
-        proxy_last_check_at: null,
-      },
-    });
-    vi.mocked(testAccountProxy).mockResolvedValue({
-      success: true,
-      data: { ok: true, ip: '203.0.113.9', status: 'ok', error: '' },
-    });
-
-    render(<AccountList />);
-    const accountCard = (await screen.findByRole('heading', { name: '验证账号' })).closest('.ios-card');
-    expect(accountCard).not.toBeNull();
-    fireEvent.click(within(accountCard as HTMLElement).getByTitle('编辑账号'));
-
-    fireEvent.click(await screen.findByLabelText('启用住宅代理'));
-    fireEvent.change(screen.getByLabelText('代理服务器'), { target: { value: 'http://gw:1000' } });
-    fireEvent.click(screen.getByRole('button', { name: '保存并测试连通性' }));
-
-    await waitFor(() => expect(testAccountProxy).toHaveBeenCalledWith('account-1'));
-    expect(await screen.findByText(/出口 IP：203\.0\.113\.9/)).toBeInTheDocument();
   });
 
   it('lets a QR account with browser memory enable scheduled refresh', async () => {
@@ -587,7 +509,7 @@ describe('AccountList session verification UI', () => {
 
     const accountCard = (await screen.findByRole('heading', { name: '验证账号' })).closest('.ios-card');
     expect(accountCard).not.toBeNull();
-    const refreshButton = within(accountCard as HTMLElement).getByTitle('通知绑定设备续期');
+    const refreshButton = within(accountCard as HTMLElement).getByTitle('立即刷新 Cookie');
     act(() => {
       fireEvent.click(refreshButton);
       fireEvent.click(refreshButton);
@@ -738,7 +660,7 @@ describe('AccountList session verification UI', () => {
     // 安装引导弹窗在扩展桥 3.5 秒超时后才自动弹出，需要更长等待
     expect(await screen.findByRole('link', { name: /下载浏览器扩展/ }, { timeout: 6500 })).toHaveAttribute(
       'href',
-      '/static/downloads/xianyu-browser-bridge-1.2.4.zip',
+      '/static/downloads/xianyu-browser-bridge-1.2.1.zip',
     );
     expect(createClientBrowserLoginSession).not.toHaveBeenCalled();
     expect(createOfficialLoginSession).not.toHaveBeenCalled();
@@ -829,50 +751,20 @@ describe('AccountList session verification UI', () => {
     });
   });
 
-  it('starts embedded cloud Chrome on the official hostname without exposing a server window', async () => {
+  it('treats the official console hostname as local and starts server Chrome from the primary button', async () => {
     stubOfficialConsoleHostname();
-    vi.mocked(createOfficialLoginSession).mockResolvedValue({
-      success: true,
-      session_id: 'official-session',
-      mode: 'qr',
-      state: 'waiting_user',
-      message: '请扫描网页中的云端 Chrome 二维码',
-      error_code: '',
-      qr_image_url: '/api/official-login/sessions/official-session/image',
-      verification_image_url: '',
-      verification_kind: 'mobile_scan',
-      required_action: 'scan_image',
-      interaction_supported: true,
-      frame_revision: 4,
-      account_id: '',
-      is_new_account: false,
-      created_at: 1,
-      updated_at: 1,
-      expires_at: 9999999999,
-    });
     render(<AccountList />);
 
     await screen.findByText('可自动续期 · 定时关闭');
     fireEvent.click(screen.getByRole('button', { name: '添加账号' }));
-    fireEvent.click(screen.getByRole('button', { name: '云端 Chrome 登录' }));
+    fireEvent.click(screen.getByRole('button', { name: '本机 Chrome 登录' }));
 
     await waitFor(() => expect(createOfficialLoginSession).toHaveBeenCalledWith({
       mode: 'qr',
-      show_browser: false,
+      show_browser: true,
     }));
     expect(clientBridgeRequests).not.toContain('XMC_GET_DEVICE');
-    expect(await screen.findByText('云端 Chrome 登录')).toBeInTheDocument();
-    expect(screen.getByRole('region', { name: '闲鱼登录页面远程操作' })).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: '重新显示 Chrome 窗口' })).not.toBeInTheDocument();
-
-    fireEvent.change(screen.getByLabelText('向闲鱼页面输入文字'), {
-      target: { value: '482615' },
-    });
-    fireEvent.click(screen.getByRole('button', { name: '发送到闲鱼页面' }));
-    await waitFor(() => expect(interactWithOfficialLogin).toHaveBeenCalledWith(
-      'official-session',
-      { kind: 'text', frame_revision: 4, text: '482615' },
-    ));
+    expect(await screen.findByText('本机 Chrome 登录窗口')).toBeInTheDocument();
   });
 
   it('offers current-device QR, web QR, SMS, and advanced manual import to remote users', async () => {
@@ -923,9 +815,9 @@ describe('AccountList session verification UI', () => {
     fireEvent.click(screen.getByRole('button', { name: '高级与运维方式' }));
     fireEvent.click(screen.getByRole('button', { name: '你的 Chrome' }));
     expect(await screen.findByText('从你的 Chrome 导入')).toBeInTheDocument();
-    expect(screen.getByRole('link', { name: '下载扩展 1.2.4' })).toHaveAttribute(
+    expect(screen.getByRole('link', { name: '下载扩展 1.2.1' })).toHaveAttribute(
       'href',
-      '/static/downloads/xianyu-browser-bridge-1.2.4.zip',
+      '/static/downloads/xianyu-browser-bridge-1.2.1.zip',
     );
     fireEvent.click(screen.getByRole('button', { name: '创建一次性配对' }));
 
@@ -943,142 +835,6 @@ describe('AccountList session verification UI', () => {
       );
     });
   });
-
-  it('keeps the same extension pairing through official verification and confirms success', async () => {
-    const pairing = {
-      pairing_id: 'verification-pairing',
-      protocol_version: 2,
-      pairing_token: 'V'.repeat(43),
-      status: 'waiting' as const,
-      message: '等待 Chrome 扩展导入',
-      expires_at: 9_999_999_999,
-      import_url: 'https://xianyu.cxywjx.top/api/browser-extension/import',
-      console_origin: 'https://xianyu.cxywjx.top',
-    };
-    const status = {
-      pairing_id: pairing.pairing_id,
-      protocol_version: pairing.protocol_version,
-      expires_at: pairing.expires_at,
-    };
-    vi.mocked(createBrowserExtensionPairing).mockResolvedValue(pairing);
-    vi.mocked(getBrowserExtensionPairing)
-      .mockResolvedValueOnce({ ...status, status: 'waiting', message: pairing.message })
-      .mockResolvedValueOnce({
-        ...status,
-        status: 'verification_required',
-        error_code: 'human_verification_required',
-        message: '需要在闲鱼官方页面完成人工验证',
-      })
-      .mockResolvedValue({
-        ...status,
-        status: 'success',
-        account_id: 'account-1',
-        message: 'Chrome 登录状态已导入',
-      });
-    vi.useFakeTimers();
-    render(<AccountList />);
-    await act(async () => {
-      for (let index = 0; index < 6; index += 1) await Promise.resolve();
-    });
-    fireEvent.click(screen.getByRole('button', { name: '添加账号' }));
-    fireEvent.click(screen.getByRole('button', { name: '高级与运维方式' }));
-    fireEvent.click(screen.getByRole('button', { name: '你的 Chrome' }));
-    await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: '创建一次性配对' }));
-    });
-    const originalBundle = (screen.getByLabelText('扩展配对信息') as HTMLTextAreaElement).value;
-    await act(async () => { await vi.advanceTimersByTimeAsync(1_500); });
-    expect(getBrowserExtensionPairing).toHaveBeenCalledTimes(1);
-    await act(async () => { await vi.advanceTimersByTimeAsync(1_500); });
-    const notice = screen.getByText('闲鱼消息页需要安全验证').closest('[role="status"]');
-    expect(notice).toHaveClass('bg-amber-50', 'text-amber-800');
-    expect(screen.getByText(/当前配对会保留，完成后扩展会自动重试/)).toBeInTheDocument();
-    const verificationLink = screen.getByRole('link', { name: '打开闲鱼消息页完成验证' });
-    expect(verificationLink).toHaveAttribute('href', 'https://www.goofish.com/im');
-    expect(verificationLink).toHaveAttribute('target', '_blank');
-    expect(verificationLink).toHaveAttribute('rel', 'noopener noreferrer');
-    expect(screen.getByLabelText('扩展配对信息')).toHaveValue(originalBundle);
-    expect(getAccountDetails).toHaveBeenCalledTimes(1);
-    await act(async () => { await vi.advanceTimersByTimeAsync(1_500); });
-    expect(getBrowserExtensionPairing).toHaveBeenCalledTimes(3);
-    expect(vi.mocked(getBrowserExtensionPairing).mock.calls).toEqual([
-      [pairing.pairing_id], [pairing.pairing_id], [pairing.pairing_id],
-    ]);
-    expect(createBrowserExtensionPairing).toHaveBeenCalledTimes(1);
-    expect(getAccountDetails).toHaveBeenCalledTimes(2);
-    expect(screen.queryByRole('dialog', { name: '添加账号' })).not.toBeInTheDocument();
-    await act(async () => { await vi.advanceTimersByTimeAsync(3_000); });
-    expect(getBrowserExtensionPairing).toHaveBeenCalledTimes(3);
-  });
-
-  it.each(['waiting', 'success', 'failed', 'network_error'] as const)(
-    'ignores %s from a superseded extension pairing without stopping the new poll',
-    async (oldOutcome) => {
-      const oldPairing = {
-        pairing_id: 'old-pairing',
-        protocol_version: 2,
-        pairing_token: 'O'.repeat(43),
-        status: 'waiting' as const,
-        message: '等待 Chrome 扩展导入',
-        expires_at: 9_999_999_999,
-        import_url: 'https://xianyu.cxywjx.top/api/browser-extension/import',
-        console_origin: 'https://xianyu.cxywjx.top',
-      };
-      const newPairing = { ...oldPairing, pairing_id: 'new-pairing', pairing_token: 'N'.repeat(43) };
-      vi.mocked(createBrowserExtensionPairing)
-        .mockResolvedValueOnce(oldPairing)
-        .mockResolvedValue(newPairing);
-      let settleOldRequest: () => void = () => { throw new Error('Old poll did not start'); };
-      vi.mocked(getBrowserExtensionPairing)
-        .mockImplementationOnce(() => new Promise((resolve, reject) => {
-          settleOldRequest = () => {
-            if (oldOutcome === 'network_error') {
-              reject(new Error('旧配对网络错误'));
-            } else {
-              resolve({
-                pairing_id: oldPairing.pairing_id,
-                protocol_version: 2,
-                status: oldOutcome,
-                message: '旧配对响应',
-                account_id: 'account-1',
-                expires_at: oldPairing.expires_at,
-              });
-            }
-          };
-        }))
-        .mockResolvedValue({
-          pairing_id: newPairing.pairing_id,
-          status: 'waiting',
-          message: newPairing.message,
-          expires_at: newPairing.expires_at,
-        });
-      vi.useFakeTimers();
-      render(<AccountList />);
-      await act(async () => {
-        for (let index = 0; index < 6; index += 1) await Promise.resolve();
-      });
-      fireEvent.click(screen.getByRole('button', { name: '添加账号' }));
-      fireEvent.click(screen.getByRole('button', { name: '高级与运维方式' }));
-      fireEvent.click(screen.getByRole('button', { name: '你的 Chrome' }));
-      await act(async () => {
-        fireEvent.click(screen.getByRole('button', { name: '创建一次性配对' }));
-      });
-      await act(async () => { await vi.advanceTimersByTimeAsync(1_500); });
-      expect(getBrowserExtensionPairing).toHaveBeenCalledTimes(1);
-      await act(async () => {
-        fireEvent.click(screen.getByRole('button', { name: '创建一次性配对' }));
-      });
-      const newBundle = (screen.getByLabelText('扩展配对信息') as HTMLTextAreaElement).value;
-      await act(async () => { settleOldRequest(); });
-      expect(screen.getByRole('dialog', { name: '添加账号' })).toBeInTheDocument();
-      expect(screen.getByLabelText('扩展配对信息')).toHaveValue(newBundle);
-      expect(screen.queryByText('旧配对响应')).not.toBeInTheDocument();
-      expect(screen.queryByText('旧配对网络错误')).not.toBeInTheDocument();
-      await act(async () => { await vi.advanceTimersByTimeAsync(1_500); });
-      expect(getBrowserExtensionPairing).toHaveBeenCalledTimes(2);
-      expect(getBrowserExtensionPairing).toHaveBeenLastCalledWith(newPairing.pairing_id);
-    },
-  );
 
   it('starts the API QR only after the user chooses the web QR entry', async () => {
     render(<AccountList />);
@@ -1328,33 +1084,6 @@ describe('AccountList session verification UI', () => {
     expect(generateQRLogin).toHaveBeenCalledTimes(2);
   });
 
-  it('shows interrupted QR sessions and allows generating a fresh QR', async () => {
-    vi.mocked(checkQRLoginStatus).mockResolvedValue({
-      status: 'interrupted',
-      session_id: 'qr-session',
-      message: '服务已重启，请重新生成二维码',
-    });
-    render(<AccountList />);
-
-    await screen.findByText('可自动续期 · 定时关闭');
-    fireEvent.click(screen.getByRole('button', { name: '添加账号' }));
-    fireEvent.click(screen.getByRole('button', { name: '网页二维码' }));
-
-    expect(await screen.findByText('服务已重启，请重新生成二维码', {}, { timeout: 3500 })).toBeInTheDocument();
-    expect(checkQRLoginStatus).toHaveBeenCalledTimes(1);
-    vi.mocked(generateQRLogin).mockResolvedValueOnce({
-      success: true,
-      session_id: 'fresh-after-restart',
-      qr_code_url: '/static/uploads/images/fresh-after-restart.png',
-    });
-    fireEvent.click(screen.getByRole('button', { name: '重新生成二维码' }));
-
-    await waitFor(() => expect(screen.getByAltText('闲鱼登录二维码')).toHaveAttribute(
-      'src', '/static/uploads/images/fresh-after-restart.png',
-    ));
-    expect(generateQRLogin).toHaveBeenCalledTimes(2);
-  });
-
   it('keeps a mobile-scan verification image in the web QR flow', async () => {
     vi.mocked(checkQRLoginStatus).mockResolvedValue({
       status: 'verification_required',
@@ -1445,6 +1174,30 @@ describe('AccountList session verification UI', () => {
     expect(screen.getByRole('heading', { name: '添加账号' })).toBeInTheDocument();
   });
 
+  it('shows interrupted QR sessions and allows generating a fresh QR', async () => {
+    vi.mocked(checkQRLoginStatus).mockResolvedValue({
+      status: 'interrupted',
+      session_id: 'qr-session',
+      message: '服务已重启，请重新生成二维码',
+    });
+    render(<AccountList />);
+
+    await screen.findByText('可自动续期 · 定时关闭');
+    fireEvent.click(screen.getByRole('button', { name: '添加账号' }));
+    fireEvent.click(screen.getByRole('button', { name: '网页二维码' }));
+    expect(await screen.findByText('服务已重启，请重新生成二维码', {}, { timeout: 4000 })).toBeInTheDocument();
+
+    vi.mocked(generateQRLogin).mockResolvedValue({
+      success: true,
+      session_id: 'fresh-session',
+      qr_code_url: '/static/uploads/images/fresh-qr.png',
+    });
+    vi.mocked(checkQRLoginStatus).mockResolvedValue({ status: 'waiting' });
+    fireEvent.click(screen.getByRole('button', { name: '重新生成二维码' }));
+    expect(await screen.findByAltText('闲鱼登录二维码')).toHaveAttribute('src', '/static/uploads/images/fresh-qr.png');
+    expect(generateQRLogin).toHaveBeenCalledTimes(2);
+  });
+
   it('stops polling and closes after the API QR session succeeds', async () => {
     vi.mocked(checkQRLoginStatus).mockResolvedValue({
       status: 'success',
@@ -1514,50 +1267,6 @@ describe('AccountList session verification UI', () => {
     },
   );
 
-  it('passes the account cid when re-scanning an expired account so login uses its residential proxy', async () => {
-    vi.mocked(getAccountDetails).mockResolvedValue([{
-      id: 'expired-proxy-account',
-      enabled: true,
-      auto_confirm: false,
-      remark: '住宅代理账号',
-      nickname: '住宅代理账号',
-      pause_duration: 0,
-      login_method: 'qr',
-      login_method_label: '扫码登录',
-      auto_refresh_supported: false,
-      reauth_required: true,
-      reauth_action: 'qr_login',
-      last_expired_at: 4321,
-    } as any]);
-    vi.mocked(getAccountSessionStatus).mockResolvedValue({
-      state: 'manual_reauth_required',
-      trigger: 'expired',
-      message: '需要重新扫码',
-      error_code: 'manual_reauth_required',
-      verification_image_url: '',
-      last_expired_at: 4321,
-      updated_at: 2000,
-    });
-
-    render(<AccountList />);
-    const reminder = await screen.findByRole('dialog', { name: '账号登录已过期' });
-    fireEvent.click(within(reminder).getByRole('button', { name: '重新扫码' }));
-    fireEvent.click(await screen.findByRole('button', { name: '网页二维码' }));
-
-    await screen.findByAltText('闲鱼登录二维码');
-    expect(generateQRLogin).toHaveBeenCalledWith('expired-proxy-account');
-  });
-
-  it('adds a brand-new account without a cid so the QR flow stays a direct connection', async () => {
-    render(<AccountList />);
-    await screen.findByText('可自动续期 · 定时关闭');
-    fireEvent.click(screen.getByRole('button', { name: '添加账号' }));
-    fireEvent.click(screen.getByRole('button', { name: '网页二维码' }));
-
-    await screen.findByAltText('闲鱼登录二维码');
-    expect(generateQRLogin).toHaveBeenCalledWith(undefined);
-  });
-
   it('shows one reminder for the same account expiry and shows a new one when last_expired_at changes', async () => {
     let lastExpiredAt = 1234;
     const expiredAccount = () => ({
@@ -1602,39 +1311,6 @@ describe('AccountList session verification UI', () => {
     render(<AccountList />);
     expect(await screen.findByRole('dialog', { name: '账号登录已过期' })).toBeInTheDocument();
     expect(window.localStorage.setItem).toHaveBeenCalledWith('xianyu-reauth:expired-account:5678', 'shown');
-  });
-
-  it('does not open an editable AI form when its settings failed to load', async () => {
-    vi.mocked(getAccountAISettings).mockRejectedValueOnce(new Error('AI 设置读取失败'));
-    render(<AccountList />);
-    const card = (await screen.findByRole('heading', { name: '验证账号' })).closest('.ios-card') as HTMLElement;
-    fireEvent.click(within(card).getByTitle('AI设置'));
-    await screen.findByText('AI 设置读取失败');
-    expect(screen.queryByRole('heading', { name: 'AI助手设置' })).not.toBeInTheDocument();
-    expect(updateAccountAISettings).not.toHaveBeenCalled();
-  });
-
-  it('invalidates a disabled diagnosis after AI is saved as enabled', async () => {
-    const settings = { ai_enabled: false, model_name: 'deepseek-v4-flash', provider_profile_id: 1,
-      base_url: 'https://api.deepseek.com', has_effective_api_key: true, api_key_source: 'profile' } as any;
-    vi.mocked(getAccountAISettings).mockResolvedValueOnce(settings).mockResolvedValue({ ...settings, ai_enabled: true });
-    vi.mocked(getAIProviders).mockResolvedValue({ providers: [{ id: 1, name: '测试平台',
-      provider_type: 'openai_compatible', default_model: settings.model_name, models_cache: [], is_default: true }] } as any);
-    vi.mocked(testAIProvider).mockResolvedValue({ reply: '测试通过', test_token: 'test-only-token' } as any);
-    vi.mocked(updateAccountAISettings).mockResolvedValue({ success: true } as any);
-    vi.mocked(getAutoReplyDiagnostics).mockResolvedValue({ runtime: { task_running: true },
-      reply: { ai_enabled: false, keyword_count: 0, conversation_count: 0 },
-      issues: ['账号 AI 回复未启用'], diagnosed_at: 1 } as any);
-    render(<AccountList />);
-    const card = (await screen.findByRole('heading', { name: '验证账号' })).closest('.ios-card') as HTMLElement;
-    fireEvent.click(within(card).getByTitle('自动回复诊断'));
-    await screen.findByText(/账号 AI 回复未启用/);
-    fireEvent.click(within(card).getByTitle('AI设置'));
-    fireEvent.click(await screen.findByRole('switch', { name: '启用 AI 自动回复' }));
-    fireEvent.click(screen.getByRole('button', { name: '测试并应用' }));
-    await screen.findByText('AI 自动回复已开启并保存');
-    expect(screen.queryByText(/账号 AI 回复未启用/)).not.toBeInTheDocument();
-    expect(updateAccountAISettings).toHaveBeenCalledWith('account-1', expect.objectContaining({ ai_enabled: true }));
   });
 
   it('loads shared reply strategies and saves all three in one request', async () => {

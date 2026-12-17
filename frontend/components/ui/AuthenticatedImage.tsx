@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 
 import { fetchAuthenticatedBlob } from '../../services/request';
 
@@ -17,7 +17,6 @@ const AuthenticatedImage: React.FC<React.ImgHTMLAttributes<HTMLImageElement>> = 
   const [resolvedSrc, setResolvedSrc] = useState(
     requiresAuthenticatedFetch(src) ? '' : src,
   );
-  const displayedBlobRef = useRef('');
 
   useEffect(() => {
     if (!src || !requiresAuthenticatedFetch(src)) {
@@ -26,28 +25,23 @@ const AuthenticatedImage: React.FC<React.ImgHTMLAttributes<HTMLImageElement>> = 
     }
 
     const controller = new AbortController();
-    let createdUrl = '';
+    let objectUrl = '';
+    setResolvedSrc('');
     void fetchAuthenticatedBlob(src, controller.signal)
       .then((blob) => {
         if (controller.signal.aborted) return;
-        createdUrl = URL.createObjectURL(blob);
-        const previous = displayedBlobRef.current;
-        displayedBlobRef.current = createdUrl;
-        setResolvedSrc(createdUrl);
-        if (previous && previous !== createdUrl) URL.revokeObjectURL(previous);
+        objectUrl = URL.createObjectURL(blob);
+        setResolvedSrc(objectUrl);
       })
       .catch(() => {
-        // Keep the last good frame visible when a refresh fails.
+        if (!controller.signal.aborted) setResolvedSrc('');
       });
 
     return () => {
       controller.abort();
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
   }, [src]);
-
-  useEffect(() => () => {
-    if (displayedBlobRef.current) URL.revokeObjectURL(displayedBlobRef.current);
-  }, []);
 
   if (!resolvedSrc) return null;
   return <img {...props} src={resolvedSrc} />;
