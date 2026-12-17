@@ -35,6 +35,8 @@ _seen_nonces: Dict[str, float] = {}
 _inventory_cache: Optional[Dict[str, Any]] = None
 _inventory_cache_at = 0.0
 _inventory_cache_lock = asyncio.Lock()
+_inventory_last_result: Optional[Dict[str, Any]] = None
+_inventory_cache_context: Optional[Tuple[str, str]] = None
 
 
 def _truthy(value: str) -> bool:
@@ -447,7 +449,9 @@ async def _send_order_event_to_invite(payload: Dict[str, Any]) -> Dict[str, Any]
         except HTTPException:
             raise
         except (aiohttp.ClientError, TimeoutError) as exc:
-                raise HTTPException(status_code=502, detail="invite order event request failed") from exc
+            raise HTTPException(status_code=502, detail="invite order event request failed") from exc
+
+
 
 
 async def generate_invite_codes(payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -474,56 +478,53 @@ async def generate_invite_codes(payload: Dict[str, Any]) -> Dict[str, Any]:
         except (aiohttp.ClientError, TimeoutError) as exc:
             raise HTTPException(status_code=502, detail="invite code generation request failed") from exc
 
-
 async def get_invite_inventory_summary() -> Dict[str, Any]:
-    """Read the invite service's available-code count with a short-lived cache."""
-    global _inventory_cache, _inventory_cache_at
+    """Read-only inventory; cache success and failure attempts for 30 seconds."""
+    from datetime import datetime, timezone
+    global _inventory_cache, _inventory_cache_at, _inventory_last_result, _inventory_cache_context
     base_url = os.getenv("XIANYU_INVITE_BASE_URL", "").strip()
     secret = _bridge_secret()
-    if not base_url or not secret or not bridge_enabled():
-        return {
-            "available": None,
-            "checked_at": None,
-            "state": "not_configured",
-            "source": "invite_fulfillment",
-        }
+    context = (base_url, hashlib.sha256(secret.encode()).hexdigest())
     async with _inventory_cache_lock:
-        now = time.monotonic()
-        if _inventory_cache and now - _inventory_cache_at < 30:
-            return dict(_inventory_cache)
-        url = base_url.rstrip("/") + "/internal/main-console/inventory-summary"
-        timeout = aiohttp.ClientTimeout(total=float(os.getenv("XIANYU_INVITE_TIMEOUT_SECONDS", "20")))
+        if not base_url or not secret or not bridge_enabled():
+            _inventory_cache = _inventory_last_result = None
+            _inventory_cache_context = None
+            return {"available": None, "checked_at": None, "state": "not_configured", "source": "invite_fulfillment"}
+        if context != _inventory_cache_context:
+            _inventory_cache = _inventory_last_result = None
+            _inventory_cache_context = context
+        if _inventory_last_result is not None and time.monotonic() - _inventory_cache_at < 30:
+            return dict(_inventory_last_result)
         try:
+            seconds = min(20.0, max(1.0, float(os.getenv("XIANYU_INVITE_TIMEOUT_SECONDS", "20"))))
+            timeout = aiohttp.ClientTimeout(total=seconds)
+            url = base_url.rstrip("/") + "/internal/main-console/inventory-summary"
             async with aiohttp.ClientSession(timeout=timeout) as session:
                 async with session.post(url, headers=_signature_headers({}, secret), data=_canonical({})) as response:
                     text = await response.text()
-                    if response.status >= 400:
-                        raise RuntimeError(f"inventory bridge returned {response.status}")
-                    result = json.loads(text) if text else {}
+                    if response.status >= 400 or len(text) > 65536:
+                        raise ValueError("invalid inventory bridge response")
+                    result = json.loads(text)
             available = result.get("available")
-            if isinstance(available, bool) or not isinstance(available, (int, float)):
-                raise ValueError("inventory response missing available count")
-            checked_at = str(result.get("checkedAt") or result.get("checked_at") or "") or None
-            _inventory_cache = {
-                "available": int(available),
-                "checked_at": checked_at,
-                "state": "ready",
-                "source": "invite_fulfillment",
-            }
-            _inventory_cache_at = now
-            return dict(_inventory_cache)
+            if type(available) is not int or available < 0:
+                raise ValueError("inventory response missing non-negative integer count")
+            checked_at = result.get("checkedAt") or result.get("checked_at")
+            if checked_at:
+                checked = datetime.fromisoformat(str(checked_at).replace("Z", "+00:00"))
+                if checked.tzinfo is None:
+                    raise ValueError("inventory timestamp must include timezone")
+                checked_at = checked.astimezone(timezone.utc).isoformat()
+            else:
+                checked_at = datetime.now(timezone.utc).isoformat()
+            _inventory_cache = {"available": available, "checked_at": checked_at, "state": "ready", "source": "invite_fulfillment"}
+            _inventory_last_result = dict(_inventory_cache)
         except Exception as exc:
             logger.warning("查询兑换中心库存失败: {}", type(exc).__name__)
-            if _inventory_cache:
-                stale = dict(_inventory_cache)
-                stale["state"] = "stale"
-                return stale
-            return {
-                "available": None,
-                "checked_at": None,
-                "state": "error",
-                "source": "invite_fulfillment",
+            _inventory_last_result = dict(_inventory_cache, state="stale") if _inventory_cache else {
+                "available": None, "checked_at": None, "state": "error", "source": "invite_fulfillment",
             }
+        _inventory_cache_at = time.monotonic()
+        return dict(_inventory_last_result)
 
 
 @invite_bridge_router.post("/internal/invite/order-events")

@@ -79,7 +79,7 @@ export interface AIReplySettings {
   model_name: string;
   api_key: string;
   base_url: string;
-  api_key_source?: 'provider' | 'site' | 'account' | 'global' | 'missing';
+  api_key_source?: 'provider' | 'account' | 'global' | 'missing';
   api_key_masked?: string;
   has_effective_api_key?: boolean;
   max_discount_percent: number;
@@ -104,8 +104,6 @@ export interface AIProviderProfile {
   preset: string;
   base_url: string;
   default_model: string;
-  /** 留空表示该平台不支持图片：带图请求不下载图片，直接走既有降级。 */
-  vision_model: string;
   models: string[];
   models_cached_at?: number | null;
   models_cache_fresh?: boolean;

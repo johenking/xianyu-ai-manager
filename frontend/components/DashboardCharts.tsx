@@ -464,3 +464,58 @@ const DashboardCharts: React.FC<{
 };
 
 export default DashboardCharts;
+
+
+/** One sortable product table combines sales rank and period-over-period growth. */
+export const DashboardProductPerformance: React.FC<{
+  analytics: OrderAnalytics; previous?: OrderAnalytics; itemNames: Record<string, string>;
+}> = ({ analytics, previous, itemNames }) => {
+  const [sort, setSort] = useState<'amount' | 'count'>('amount');
+  const rows = useMemo(() => [...(analytics.item_stats || [])].sort((a, b) =>
+    sort === 'amount' ? b.total_amount - a.total_amount || b.order_count - a.order_count
+      : b.order_count - a.order_count || b.total_amount - a.total_amount), [analytics.item_stats, sort]);
+  const previousCounts = new Map<string, number>((previous?.item_stats || []).map((item) => [item.item_id, item.order_count]));
+  return <section className={`${PANEL_CLASS} p-4 sm:p-6`} aria-label="商品表现">
+    <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+      <PanelTitle title="商品表现" sub="成交榜与增长信息合并展示 · 退款完成订单已扣除" />
+      <div role="group" aria-label="商品表现排序方式" className="flex rounded-lg bg-gray-100 p-1">
+        {([['amount', '销售额'], ['count', '订单量']] as const).map(([value, label]) =>
+          <button type="button" key={value} aria-pressed={sort === value} onClick={() => setSort(value)}
+            className={`min-h-11 rounded-md px-3 text-sm font-bold ${sort === value ? 'bg-white text-gray-900 shadow-sm' : 'text-gray-500'}`}>{label}</button>)}
+      </div>
+    </div>
+    {rows.length === 0 ? <p className="py-10 text-center text-sm text-gray-400">暂无成交商品数据</p> :
+      <div className="max-h-[440px] overflow-auto"><table className="w-full min-w-[600px] text-sm">
+        <thead className="sticky top-0 bg-white text-left text-xs text-gray-500"><tr>
+          <th className="py-3 font-medium">商品</th><th className="py-3 text-right font-medium">订单</th>
+          <th className="py-3 text-right font-medium">销售额</th><th className="py-3 text-right font-medium">客单价</th>
+          <th className="py-3 text-right font-medium">订单量环比</th></tr></thead>
+        <tbody>{rows.map((item) => {
+          const prev = previousCounts.get(item.item_id) || 0;
+          const growth = prev > 0 ? (item.order_count - prev) / prev : null;
+          return <tr key={item.item_id} className="border-t border-gray-100">
+            <td className="max-w-[250px] py-3 pr-4"><span className="block truncate font-semibold" title={itemDisplayName(item.item_id, itemNames[item.item_id])}>{itemDisplayName(item.item_id, itemNames[item.item_id])}</span></td>
+            <td className="text-right tabular-nums">{item.order_count}</td><td className="text-right tabular-nums">¥{formatMoney(item.total_amount)}</td>
+            <td className="text-right tabular-nums">¥{formatMoney(item.avg_amount)}</td>
+            <td className="text-right tabular-nums">{growth === null ? '上期无订单' : `${growth > 0 ? '+' : ''}${(growth * 100).toFixed(1)}%`}</td>
+          </tr>;
+        })}</tbody></table></div>}
+  </section>;
+};
+
+export const DashboardPriceDistribution: React.FC<{ orders: Order[]; loading: boolean }> = ({ orders, loading }) => {
+  const price = useMemo(() => buildPriceBins(orders), [orders]);
+  return <section className={`${PANEL_CLASS} p-4 sm:p-6`} aria-label="客单价分布">
+    <PanelTitle title="客单价分布" sub={`可选深度分析 · ${price.excluded} 笔缺少金额的订单未计入`} />
+    {loading && orders.length === 0 ? <p className="py-8 text-sm text-gray-400">数据加载中...</p> : <Histogram bins={price.bins} emptyText="暂无订单明细" />}
+  </section>;
+};
+
+export const DashboardAccountContribution: React.FC<{ analytics: OrderAnalytics }> = ({ analytics }) => (
+  <section className={`${PANEL_CLASS} p-4 sm:p-6`} aria-label="账号贡献">
+    <PanelTitle title="账号贡献" sub="按销售额排序 · 前 6" />
+    <ContributionList rows={(analytics.account_stats || []).slice(0, 6).map((entry) => ({
+      key: entry.cookie_id, label: entry.account_name, amount: entry.total_amount, count: entry.order_count,
+    }))} emptyText="暂无账号成交数据" />
+  </section>
+);

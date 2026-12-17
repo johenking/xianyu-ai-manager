@@ -23,13 +23,6 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-# Export before importing the application: DBManager initialization is not read-only.
-if __name__ == '__main__' and '--export-replay' in sys.argv:
-    from ops.export_order_replay import main as export_main
-    sys.argv.remove('--export-replay')
-    export_main()
-    raise SystemExit(0)
-
 from db_manager import db_manager  # noqa: E402
 from ai_reply_engine import AIReplyEngine, ai_reply_engine  # noqa: E402
 

@@ -120,6 +120,7 @@ from invite_bridge import (
     generate_invite_codes as forward_generate_invite_codes,
     get_invite_inventory_summary,
 )
+
 from session_registry import (
     get_session_registry,
     sanitize_log_record,
@@ -2699,116 +2700,6 @@ def _browser_import_probe_context(
     }
 
 
-def _chat_stability_login_snapshot(
-    user_id: int, unb: str, *, account_id: Optional[str] = None,
-) -> Optional[Dict[str, Any]]:
-    """Capture an enabled, owned account before a platform await; never log this value."""
-    from services.chat_send_scheduler import chat_stability_policy
-
-    get_setting = getattr(db_manager, "get_system_setting", None)
-    try:
-        raw_setting = get_setting("chat_stability_rollout") if callable(get_setting) else None
-    except Exception:
-        return None
-    try:
-        rollout = json.loads(raw_setting) if isinstance(raw_setting, str) else raw_setting
-    except (ValueError, TypeError):
-        return None
-    if not isinstance(rollout, dict) or rollout.get("mode") != "on":
-        return None
-    if not unb or not callable(getattr(db_manager, "get_all_cookies", None)):
-        return None
-    with db_manager.lock:
-        for candidate_id in db_manager.get_all_cookies(user_id):
-            if account_id is not None and candidate_id != account_id:
-                continue
-            if chat_stability_policy(candidate_id, user_id, db_manager) is None:
-                continue
-            details = db_manager.get_cookie_details(candidate_id) or {}
-            stored_unb = str(details.get("xianyu_unb") or "").strip()
-            cookie_unb = str(parse_cookie_string(details.get("value") or "").get("unb") or "").strip()
-            if details.get("user_id") != user_id or (stored_unb or cookie_unb) != unb:
-                continue
-            if cookie_unb != unb or not isinstance(details.get("cookie_revision"), int):
-                raise ClientBrowserError(
-                    "账号会话版本不完整，请重新检查账号状态",
-                    error_code="session_snapshot_invalid", http_status=409,
-                )
-            context = _browser_import_probe_context(user_id, unb, account_id=candidate_id)
-            return {
-                "account_id": candidate_id, "user_id": user_id, "unb": unb,
-                "cookie_revision": details["cookie_revision"],
-                "stored_unb": stored_unb,
-                "cookie_value": str(details.get("value") or ""),
-                "last_login_at": details.get("last_login_at"),
-                "browser_user_agent": str(details.get("browser_user_agent") or ""),
-                "probe_context": context,
-            }
-    return None
-
-
-async def _probe_chat_stability_login(snapshot, cookie_string, user_agent, context):
-    if snapshot is None:
-        return await probe_message_session_async(cookie_string, user_agent, **context)
-    from services.session_probe_coordinator import coalesce_session_probe
-
-    return await coalesce_session_probe(
-        (snapshot["user_id"], snapshot["account_id"], snapshot["cookie_revision"]),
-        cookie_string, user_agent, context, probe_message_session_async,
-    )
-
-
-def _save_login_against_snapshot(
-    expected: Dict[str, Any], *, user_id: int, cookies_str: str,
-    validated_unb: str, login_method: str, browser_user_agent: str,
-    has_l3_memory: Optional[bool],
-) -> Dict[str, Any]:
-    """Check and save under the existing single-worker DAL lock, without an await."""
-    account_id = expected["account_id"]
-    with db_manager.lock:
-        current = db_manager.get_cookie_details(account_id) or {}
-        if (
-            expected["user_id"] != user_id or expected["unb"] != validated_unb
-            or current.get("user_id") != user_id
-            or current.get("cookie_revision") != expected["cookie_revision"]
-            or str(current.get("xianyu_unb") or "").strip() != expected["stored_unb"]
-            or str(current.get("value") or "") != expected["cookie_value"]
-            or current.get("last_login_at") != expected["last_login_at"]
-            or str(current.get("browser_user_agent") or "") != expected["browser_user_agent"]
-            or db_manager.get_account_proxy_config(account_id) != expected["probe_context"]["proxy"]
-        ):
-            raise ClientBrowserError(
-                "账号已更新，旧验证结果未覆盖当前登录态",
-                error_code="session_changed_during_validation", http_status=409,
-            )
-        renewal = expected.get("renewal_task")
-        if renewal:
-            if login_method != "password" or has_l3_memory is not None:
-                raise ValueError("invalid_renewal_persistence_contract")
-            committed = db_manager.commit_validated_client_renewal(
-                expected, cookie_value=cookies_str, browser_user_agent=browser_user_agent,
-            )
-            if committed.get("state") != "committed":
-                raise ClientBrowserError(
-                    "续期结果未提交，当前登录态已保留",
-                    error_code=committed.get("reason") or "renewal_commit_failed",
-                    http_status=409 if committed.get("state") == "superseded" else 503,
-                )
-            expected["renewal_committed"] = True
-        elif not db_manager.update_cookie_account_info(
-            account_id, cookie_value=cookies_str, user_id=user_id,
-            browser_user_agent=browser_user_agent or None,
-            login_method=login_method, login_validated=True, has_l3_memory=has_l3_memory,
-        ):
-            raise RuntimeError("已验证登录态保存失败")
-        saved = db_manager.get_cookie_details(account_id)
-        db_manager.update_account_session_refresh(
-            account_id, state="success", trigger=f"{normalize_login_method(login_method)}_login",
-            message="登录状态已验证",
-        )
-        return {"account_id": account_id, "cookie_revision": saved["cookie_revision"]}
-
-
 @accounts_router.post("/api/browser-extension/import")
 async def import_browser_extension_cookies(
     payload: BrowserExtensionImportIn,
@@ -4420,11 +4311,7 @@ async def check_qr_code_status(session_id: str, current_user: Dict[str, Any] = D
                     },
                     # 建档就地验证的三态结论直接落库：实测通过才标 1，实测
                     # 不通过如实清零，没验证过则保持原值。
-                    has_l3_memory=(
-                        cookies_info.get('l3_quick_entry_verified')
-                        if cookies_info.get('l3_quick_entry_verified') is not None
-                        else cookies_info.get('has_l3_memory')
-                    ),
+                    has_l3_memory=cookies_info.get('l3_quick_entry_verified'),
                 )
                 status_info['account_info'] = account_info
                 qr_login_manager.mark_persisted(session_id)
@@ -8728,53 +8615,21 @@ def _remove_account_verification_images(cookie_id: str) -> None:
         remove_verification_image(str(image_path))
 
 
-CLIENT_RENEWAL_TASK_MESSAGES = {
-    'pending': '等待绑定的当前设备领取续期任务',
-    'claimed': '当前设备已领取任务，正在自动完成登录续期',
-    'action_required': '请在当前设备已打开的页面完成一次人工验证',
-    'validating': '正在校验续期结果',
-}
-
-
 def _current_session_refresh_status(cookie_id: str) -> Dict[str, Any]:
     refresh_status = db_manager.get_account_session_refresh(cookie_id)
     state = refresh_status.get('state')
     registry_active = active_refresh_registry.is_active(cookie_id)
     if state in {'refreshing', 'verification_required'} and not registry_active:
-        # 客户端设备续期的浏览器跑在用户自己的 Chrome 插件里，服务端注册表永远
-        # 是空的，不能据此判定「没人在验证」（2026-08-31：刚发起就被翻成
-        # action_required）。真正的事实来源是 client_renewal_tasks。
-        client_task = db_manager.get_active_client_renewal_task(cookie_id)
-        if client_task:
-            # 只读投影：状态页每天被轮询上千次，这里不回写，避免写放大，
-            # 也避免与插件并发上报的任务状态互相覆盖。
-            refresh_status['client_renewal_task_state'] = client_task['state']
-            refresh_status['message'] = CLIENT_RENEWAL_TASK_MESSAGES.get(
-                client_task['state'], refresh_status.get('message') or ''
-            )
-        else:
-            client_device_pending = (
-                str(refresh_status.get('error_code') or '')
-                == 'client_device_renewal_pending'
-            )
-            _remove_account_verification_images(cookie_id)
-            db_manager.update_account_session_refresh(
-                cookie_id,
-                state='action_required',
-                trigger=refresh_status.get('trigger') or 'automatic',
-                message=(
-                    '绑定的当前设备没有在有效期内完成续期，请重新发起'
-                    if client_device_pending
-                    else '需要手动开始一次验证，当前没有正在运行的官方浏览器'
-                ),
-                error_code=(
-                    'client_device_renewal_unclaimed'
-                    if client_device_pending
-                    else 'browser_session_missing'
-                ),
-            )
-            refresh_status = db_manager.get_account_session_refresh(cookie_id)
-            state = refresh_status.get('state')
+        _remove_account_verification_images(cookie_id)
+        db_manager.update_account_session_refresh(
+            cookie_id,
+            state='action_required',
+            trigger=refresh_status.get('trigger') or 'automatic',
+            message='需要手动开始一次验证，当前没有正在运行的官方浏览器',
+            error_code='browser_session_missing',
+        )
+        refresh_status = db_manager.get_account_session_refresh(cookie_id)
+        state = refresh_status.get('state')
     if (
         state in {'refreshing', 'verification_required'}
         and registry_active
@@ -9864,27 +9719,27 @@ def _default_dashboard_layout(is_admin: bool) -> Dict[str, Any]:
 
 
 def _normalize_dashboard_layout(raw: Any, is_admin: bool) -> Dict[str, Any]:
+    """Validate a user-owned layout while preserving its submitted order."""
+    if (not isinstance(raw, dict) or type(raw.get("version")) is not int
+            or raw["version"] != 1 or not isinstance(raw.get("cards"), list)
+            or len(raw["cards"]) > len(DASHBOARD_CARD_IDS)):
+        raise HTTPException(status_code=400, detail="看板布局格式或版本无效")
     default = _default_dashboard_layout(is_admin)
-    if not isinstance(raw, dict) or raw.get("version") != 1 or not isinstance(raw.get("cards"), list):
-        return default
     supplied = {}
     for card in raw["cards"]:
-        if not isinstance(card, dict) or card.get("id") not in DASHBOARD_CARD_IDS:
+        if not isinstance(card, dict):
+            raise HTTPException(status_code=400, detail="看板布局格式无效")
+        card_id = card.get("id")
+        if not isinstance(card_id, str) or card_id not in DASHBOARD_CARD_IDS:
             raise HTTPException(status_code=400, detail="看板布局包含未知模块")
-        card_id = card["id"]
         if card_id in supplied:
             raise HTTPException(status_code=400, detail="看板布局包含重复模块")
-        supplied[card_id] = bool(card.get("visible", True))
-    result = {
-        "version": 1,
-        "cards": [{"id": card_id, "visible": supplied.get(card_id, card_id in {c["id"] for c in default["cards"] if c["visible"]})}
-                  for card_id in DASHBOARD_CARD_IDS],
-    }
-    if not is_admin:
-        for card in result["cards"]:
-            if card["id"] == "site_overview":
-                card["visible"] = False
-    return result
+        if type(card.get("visible")) is not bool:
+            raise HTTPException(status_code=400, detail="模块显示状态必须是布尔值")
+        supplied[card_id] = card["visible"] if is_admin or card_id != "site_overview" else False
+    cards = [{"id": card_id, "visible": visible} for card_id, visible in supplied.items()]
+    cards.extend(card for card in default["cards"] if card["id"] not in supplied)
+    return {"version": 1, "cards": cards}
 
 
 @orders_router.get('/api/dashboard/layout')
@@ -9896,7 +9751,7 @@ def get_dashboard_layout(current_user: Dict[str, Any] = Depends(get_current_user
     try:
         raw = json.loads(setting.get("value") or "")
         return _normalize_dashboard_layout(raw, is_admin)
-    except (TypeError, ValueError, json.JSONDecodeError):
+    except (TypeError, ValueError, HTTPException):
         return _default_dashboard_layout(is_admin)
 
 
@@ -12569,9 +12424,7 @@ async def catch_all_route(path: str):
 from support_api import install as install_support_routes
 install_support_routes(content_router, get_current_user, lambda: db_manager)
 from ai_reply_feedback_api import install as install_reply_feedback_routes
-install_reply_feedback_routes(ai_router, get_current_user, lambda: db_manager)
-from ai_reply_delivery_api import install as install_reply_delivery_routes
-install_reply_delivery_routes(ai_router, get_current_user, lambda: db_manager)
+install_reply_feedback_routes(app, get_current_user, lambda: db_manager)
 from settlement_api import install as install_settlement_routes
 install_settlement_routes(orders_router, get_current_user, lambda: db_manager)
 include_domain_routers(app)
@@ -12580,3 +12433,113 @@ include_domain_routers(app)
 # 移除自动启动，由Start.py或手动启动
 # if __name__ == "__main__":
 #     uvicorn.run(app, host="0.0.0.0", port=8080)
+
+
+def _save_login_against_snapshot(
+    expected: Dict[str, Any], *, user_id: int, cookies_str: str,
+    validated_unb: str, login_method: str, browser_user_agent: str,
+    has_l3_memory: Optional[bool],
+) -> Dict[str, Any]:
+    """Check and save under the existing single-worker DAL lock, without an await."""
+    account_id = expected["account_id"]
+    with db_manager.lock:
+        current = db_manager.get_cookie_details(account_id) or {}
+        if (
+            expected["user_id"] != user_id or expected["unb"] != validated_unb
+            or current.get("user_id") != user_id
+            or current.get("cookie_revision") != expected["cookie_revision"]
+            or str(current.get("xianyu_unb") or "").strip() != expected["stored_unb"]
+            or str(current.get("value") or "") != expected["cookie_value"]
+            or current.get("last_login_at") != expected["last_login_at"]
+            or str(current.get("browser_user_agent") or "") != expected["browser_user_agent"]
+            or db_manager.get_account_proxy_config(account_id) != expected["probe_context"]["proxy"]
+        ):
+            raise ClientBrowserError(
+                "账号已更新，旧验证结果未覆盖当前登录态",
+                error_code="session_changed_during_validation", http_status=409,
+            )
+        renewal = expected.get("renewal_task")
+        if renewal:
+            if login_method != "password" or has_l3_memory is not None:
+                raise ValueError("invalid_renewal_persistence_contract")
+            committed = db_manager.commit_validated_client_renewal(
+                expected, cookie_value=cookies_str, browser_user_agent=browser_user_agent,
+            )
+            if committed.get("state") != "committed":
+                raise ClientBrowserError(
+                    "续期结果未提交，当前登录态已保留",
+                    error_code=committed.get("reason") or "renewal_commit_failed",
+                    http_status=409 if committed.get("state") == "superseded" else 503,
+                )
+            expected["renewal_committed"] = True
+        elif not db_manager.update_cookie_account_info(
+            account_id, cookie_value=cookies_str, user_id=user_id,
+            browser_user_agent=browser_user_agent or None,
+            login_method=login_method, login_validated=True, has_l3_memory=has_l3_memory,
+        ):
+            raise RuntimeError("已验证登录态保存失败")
+        saved = db_manager.get_cookie_details(account_id)
+        db_manager.update_account_session_refresh(
+            account_id, state="success", trigger=f"{normalize_login_method(login_method)}_login",
+            message="登录状态已验证",
+        )
+        return {"account_id": account_id, "cookie_revision": saved["cookie_revision"]}
+
+
+async def _probe_chat_stability_login(snapshot, cookie_string, user_agent, context):
+    if snapshot is None:
+        return await probe_message_session_async(cookie_string, user_agent, **context)
+    from services.session_probe_coordinator import coalesce_session_probe
+
+    return await coalesce_session_probe(
+        (snapshot["user_id"], snapshot["account_id"], snapshot["cookie_revision"]),
+        cookie_string, user_agent, context, probe_message_session_async,
+    )
+
+
+def _chat_stability_login_snapshot(
+    user_id: int, unb: str, *, account_id: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Capture an enabled, owned account before a platform await; never log this value."""
+    from services.chat_send_scheduler import chat_stability_policy
+
+    get_setting = getattr(db_manager, "get_system_setting", None)
+    try:
+        raw_setting = get_setting("chat_stability_rollout") if callable(get_setting) else None
+    except Exception:
+        return None
+    try:
+        rollout = json.loads(raw_setting) if isinstance(raw_setting, str) else raw_setting
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(rollout, dict) or rollout.get("mode") != "on":
+        return None
+    if not unb or not callable(getattr(db_manager, "get_all_cookies", None)):
+        return None
+    with db_manager.lock:
+        for candidate_id in db_manager.get_all_cookies(user_id):
+            if account_id is not None and candidate_id != account_id:
+                continue
+            if chat_stability_policy(candidate_id, user_id, db_manager) is None:
+                continue
+            details = db_manager.get_cookie_details(candidate_id) or {}
+            stored_unb = str(details.get("xianyu_unb") or "").strip()
+            cookie_unb = str(parse_cookie_string(details.get("value") or "").get("unb") or "").strip()
+            if details.get("user_id") != user_id or (stored_unb or cookie_unb) != unb:
+                continue
+            if cookie_unb != unb or not isinstance(details.get("cookie_revision"), int):
+                raise ClientBrowserError(
+                    "账号会话版本不完整，请重新检查账号状态",
+                    error_code="session_snapshot_invalid", http_status=409,
+                )
+            context = _browser_import_probe_context(user_id, unb, account_id=candidate_id)
+            return {
+                "account_id": candidate_id, "user_id": user_id, "unb": unb,
+                "cookie_revision": details["cookie_revision"],
+                "stored_unb": stored_unb,
+                "cookie_value": str(details.get("value") or ""),
+                "last_login_at": details.get("last_login_at"),
+                "browser_user_agent": str(details.get("browser_user_agent") or ""),
+                "probe_context": context,
+            }
+    return None

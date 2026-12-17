@@ -1,6 +1,5 @@
 """Account-owned support configuration and task APIs; no live credentials in responses."""
 import json
-import re
 import time
 import uuid
 from typing import Literal
@@ -9,7 +8,7 @@ from urllib.parse import urlsplit
 from fastapi import Depends, HTTPException
 from pydantic import BaseModel, Field
 
-from support_handoff import SupportService, send_channel
+from support_handoff import REASONS, SupportService, send_channel
 
 FIELDS = {
     'bark': ('server_url','device_key'), 'feishu': ('webhook_url',),
@@ -59,8 +58,6 @@ def validate_config(kind, supplied, old=None):
             u=urlsplit(str(v))
             if u.scheme!='https' or not u.hostname or u.username or u.password:
                 raise ValueError('https_required')
-    if kind == 'bark' and not re.fullmatch(r'[A-Za-z0-9_-]+', str(values.get('device_key',''))):
-        raise ValueError('device_key_format')
     return values
 
 
@@ -100,7 +97,6 @@ def install(router, auth, get_db):
                 raise ValueError('update_failed')
             with get_db().lock, get_db().conn:
                 get_db().conn.execute('UPDATE support_receipts SET confirmed_at=NULL WHERE channel_id=? AND task_id IS NULL', (channel_id,))
-                get_db().conn.execute('UPDATE message_notifications SET ai_handoff_enabled=0 WHERE channel_id=?', (channel_id,))
             return {'updated':True}
         except (ValueError,PermissionError) as exc:
             raise error(exc)
@@ -133,20 +129,6 @@ def install(router, auth, get_db):
                 db.conn.execute('UPDATE message_notifications SET ai_handoff_enabled=? WHERE cookie_id=? AND channel_id=?',(int(payload.ai_handoff_enabled),cookie_id,payload.channel_id))
             return {'updated':True}
         except (ValueError,PermissionError) as exc:
-            raise error(exc)
-
-    @router.delete('/support/accounts/{cookie_id}/notifications/{channel_id}')
-    def unbind(cookie_id: str, channel_id: int, user=Depends(auth)):
-        db=get_db(); svc=service()
-        try:
-            svc.owned(cookie_id,user['user_id'])
-            channel=db.get_notification_channel(channel_id,user['user_id'])
-            if not channel:
-                raise PermissionError()
-            with db.lock, db.conn:
-                db.conn.execute('DELETE FROM message_notifications WHERE cookie_id=? AND channel_id=?',(cookie_id,channel_id))
-            return {'updated':True}
-        except PermissionError as exc:
             raise error(exc)
 
     @router.post('/support/channels/{channel_id}/test')
@@ -186,6 +168,22 @@ def install(router, auth, get_db):
             return svc.query('SELECT id,reason,question,state,created_at,updated_at FROM support_tasks WHERE cookie_id=? ORDER BY created_at DESC LIMIT 100',(cookie_id,))
         except PermissionError as exc:
             raise error(exc)
+
+    @router.get('/support/quote-tasks')
+    def quote_tasks(user=Depends(auth)):
+        rows = service().query("""SELECT t.id,t.reason,t.state,t.created_at,t.evidence,
+                   COALESCE(NULLIF(TRIM(c.remark),''),NULLIF(TRIM(c.xianyu_nick),''),'未命名账号') AS account_name,
+                   COALESCE(NULLIF(i.item_title,''),'未知商品') AS item_title
+            FROM support_tasks t JOIN cookies c ON c.id=t.cookie_id
+            LEFT JOIN item_info i ON i.cookie_id=t.cookie_id AND i.item_id=t.item_id
+            WHERE c.user_id=? AND t.state<>'closed' AND t.reason IN ('quote_ready','intake_guard','buyer_requested')
+              AND CASE WHEN json_valid(t.evidence) THEN json_extract(t.evidence,'$.kind') END='cad_quote_intake'
+            ORDER BY t.created_at DESC,t.id DESC LIMIT 50""", (user['user_id'],))
+        for row in rows:
+            evidence = json.loads(row.pop('evidence'))
+            row.update(reason_label=REASONS[row['reason']], package=evidence.get('package') or {},
+                       images=evidence.get('images') or [], brief=evidence.get('brief') or '')
+        return rows
 
     @router.get('/support/tasks/{task_id}')
     def detail(task_id: str, user=Depends(auth)):

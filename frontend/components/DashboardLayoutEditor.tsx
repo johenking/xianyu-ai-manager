@@ -17,7 +17,7 @@ export const DASHBOARD_CARD_LABELS: Record<DashboardCardId, string> = {
 
 export const DEFAULT_DASHBOARD_LAYOUT = (isAdmin: boolean): DashboardLayout => {
   const visible = new Set<DashboardCardId>([
-    'overview', 'daily_trend', 'timing', 'product_performance', 'action_queue', 'orders',
+    'overview', 'timing', 'product_performance', 'action_queue', 'orders',
   ]);
   if (isAdmin) visible.add('site_overview');
   return {
@@ -43,11 +43,14 @@ const DashboardLayoutEditor: React.FC<DashboardLayoutEditorProps> = ({
   layout, isAdmin, saving, status, onChange, onSave, onReset,
 }) => {
   const [dragging, setDragging] = useState<DashboardCardId | null>(null);
-  const cards = useMemo(() => layout.cards.filter((card) => isAdmin || card.id !== 'site_overview'), [isAdmin, layout.cards]);
+  const cards = useMemo(() => layout.cards.filter((card) => card.id !== 'daily_trend' && (isAdmin || card.id !== 'site_overview')), [isAdmin, layout.cards]);
   const move = (id: DashboardCardId, delta: number) => {
+    if (saving) return;
     const index = layout.cards.findIndex((card) => card.id === id);
-    const nextIndex = index + delta;
-    if (index < 0 || nextIndex < 0 || nextIndex >= layout.cards.length) return;
+    const visibleIndex = cards.findIndex((card) => card.id === id);
+    const neighbor = cards[visibleIndex + delta];
+    const nextIndex = neighbor ? layout.cards.findIndex((card) => card.id === neighbor.id) : -1;
+    if (index < 0 || nextIndex < 0) return;
     const next = [...layout.cards];
     [next[index], next[nextIndex]] = [next[nextIndex], next[index]];
     onChange({ ...layout, cards: next });
@@ -57,7 +60,7 @@ const DashboardLayoutEditor: React.FC<DashboardLayoutEditorProps> = ({
     cards: layout.cards.map((card) => card.id === id ? { ...card, visible: !card.visible } : card),
   });
   const moveTo = (id: DashboardCardId, targetId: DashboardCardId) => {
-    if (id === targetId) return;
+    if (saving || id === targetId) return;
     const next = [...layout.cards];
     const from = next.findIndex((card) => card.id === id);
     const to = next.findIndex((card) => card.id === targetId);
@@ -73,14 +76,14 @@ const DashboardLayoutEditor: React.FC<DashboardLayoutEditorProps> = ({
         <div className="flex items-center gap-2">
           <Settings2 className="h-4 w-4 text-gray-500" />
           <h3 className="text-sm font-extrabold text-gray-900">自定义看板</h3>
-          <span className="text-xs text-gray-400">拖拽或使用键盘按钮排序</span>
+          <span className="text-xs text-gray-400">拖拽或按钮排序；概览内指标与趋势为一个整体</span>
         </div>
         <div className="flex items-center gap-2">
           <span className="text-xs text-gray-500" role="status" aria-live="polite">{status}</span>
-          <button type="button" onClick={onReset} className="inline-flex min-h-10 items-center gap-1 rounded-lg px-3 text-xs font-bold text-gray-600 hover:bg-gray-100">
+          <button type="button" onClick={onReset} disabled={saving} className="inline-flex min-h-11 items-center gap-1 rounded-lg px-3 text-xs font-bold text-gray-600 hover:bg-gray-100">
             <RotateCcw className="h-3.5 w-3.5" />恢复默认
           </button>
-          <button type="button" onClick={onSave} disabled={saving} className="inline-flex min-h-10 items-center gap-1 rounded-lg bg-gray-900 px-3 text-xs font-bold text-white disabled:opacity-50">
+          <button type="button" onClick={onSave} disabled={saving} className="inline-flex min-h-11 items-center gap-1 rounded-lg bg-gray-900 px-3 text-xs font-bold text-white disabled:opacity-50">
             <Save className="h-3.5 w-3.5" />{saving ? '保存中' : '保存布局'}
           </button>
         </div>
@@ -90,22 +93,22 @@ const DashboardLayoutEditor: React.FC<DashboardLayoutEditorProps> = ({
           <div
             key={card.id}
             role="listitem"
-            draggable
-            onDragStart={() => setDragging(card.id)}
+            draggable={!saving}
+            onDragStart={(event) => { event.dataTransfer?.setData('text/plain', card.id); setDragging(card.id); }}
             onDragEnd={() => setDragging(null)}
             onDragOver={(event) => event.preventDefault()}
-            onDrop={() => { if (dragging) moveTo(dragging, card.id); setDragging(null); }}
-            className={`flex min-h-12 items-center gap-2 rounded-xl border px-3 py-2 ${dragging === card.id ? 'border-gray-900 bg-gray-50' : 'border-gray-100'}`}
+            onDrop={(event) => { event.preventDefault(); if (dragging) moveTo(dragging, card.id); setDragging(null); }}
+            className={`flex min-h-12 items-center gap-2 rounded-xl border px-2 py-2 ${dragging === card.id ? 'border-gray-900 bg-gray-50' : 'border-gray-100'}`}
           >
             <GripVertical className="h-4 w-4 shrink-0 text-gray-300" aria-hidden="true" />
             <span className="min-w-0 flex-1 truncate text-sm font-semibold text-gray-800">{DASHBOARD_CARD_LABELS[card.id]}</span>
-            <button type="button" onClick={() => toggle(card.id)} className="rounded-md p-2 text-gray-500 hover:bg-gray-100" aria-label={`${card.visible ? '隐藏' : '显示'}${DASHBOARD_CARD_LABELS[card.id]}`}>
+            <button type="button" onClick={() => toggle(card.id)} disabled={saving} aria-pressed={card.visible} className="inline-flex min-h-11 min-w-11 items-center justify-center rounded-md p-2 text-gray-500 hover:bg-gray-100" aria-label={`${card.visible ? '隐藏' : '显示'}${DASHBOARD_CARD_LABELS[card.id]}`}>
               {card.visible ? <Eye className="h-4 w-4" /> : <EyeOff className="h-4 w-4" />}
             </button>
-            <button type="button" onClick={() => move(card.id, -1)} disabled={index === 0} className="rounded-md p-2 text-gray-500 hover:bg-gray-100 disabled:opacity-30" aria-label={`上移${DASHBOARD_CARD_LABELS[card.id]}`}>
+            <button type="button" onClick={() => move(card.id, -1)} disabled={saving || index === 0} className="inline-flex min-h-11 min-w-11 items-center justify-center rounded-md p-2 text-gray-500 hover:bg-gray-100 disabled:opacity-30" aria-label={`上移${DASHBOARD_CARD_LABELS[card.id]}`}>
               <ChevronUp className="h-4 w-4" />
             </button>
-            <button type="button" onClick={() => move(card.id, 1)} disabled={index === cards.length - 1} className="rounded-md p-2 text-gray-500 hover:bg-gray-100 disabled:opacity-30" aria-label={`下移${DASHBOARD_CARD_LABELS[card.id]}`}>
+            <button type="button" onClick={() => move(card.id, 1)} disabled={saving || index === cards.length - 1} className="inline-flex min-h-11 min-w-11 items-center justify-center rounded-md p-2 text-gray-500 hover:bg-gray-100 disabled:opacity-30" aria-label={`下移${DASHBOARD_CARD_LABELS[card.id]}`}>
               <ChevronDown className="h-4 w-4" />
             </button>
           </div>
@@ -116,3 +119,26 @@ const DashboardLayoutEditor: React.FC<DashboardLayoutEditorProps> = ({
 };
 
 export default DashboardLayoutEditor;
+
+
+/** Reject malformed layouts locally too; unknown backend records fall back safely. */
+export const normalizeDashboardLayout = (value: unknown, isAdmin: boolean): DashboardLayout => {
+  const defaults = DEFAULT_DASHBOARD_LAYOUT(isAdmin);
+  if (!value || typeof value !== 'object') return defaults;
+  const input = value as Partial<DashboardLayout>;
+  if (input.version !== 1 || !Array.isArray(input.cards) || input.cards.length > defaults.cards.length) return defaults;
+  const seen = new Set<DashboardCardId>();
+  const cards: DashboardLayout['cards'] = [];
+  for (const card of input.cards) {
+    if (!card || typeof card.id !== 'string' || !Object.prototype.hasOwnProperty.call(DASHBOARD_CARD_LABELS, card.id)
+      || typeof card.visible !== 'boolean' || seen.has(card.id)) return defaults;
+    seen.add(card.id);
+    cards.push({ id: card.id, visible: card.id === 'site_overview' && !isAdmin ? false : card.visible });
+  }
+  const complete = [...cards, ...defaults.cards.filter((card) => !seen.has(card.id))];
+  // Read compatibility only; never auto-save or reset other user preferences.
+  const overviewVisible = complete.some((card) => (card.id === 'overview' || card.id === 'daily_trend') && card.visible);
+  return { version: 1, cards: complete.map((card) => card.id === 'overview'
+    ? { ...card, visible: overviewVisible }
+    : card.id === 'daily_trend' ? { ...card, visible: false } : card) };
+};

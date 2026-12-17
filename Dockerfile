@@ -20,10 +20,12 @@ WORKDIR /frontend
 COPY frontend/package*.json ./
 
 # 安装前端依赖
-RUN npm ci
+RUN npm ci --registry=https://registry.npmmirror.com --no-audit --no-fund --fetch-retries=5 --fetch-timeout=60000 --maxsockets=8
 
 # 复制前端源码并构建
 COPY frontend/ ./
+COPY browser_extension/ /browser_extension/
+RUN apk add --no-cache python3
 RUN npm run build
 
 # ==================== Python Builder Stage ====================
@@ -37,13 +39,13 @@ RUN apt-get update && \
         && apt-get clean && rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/*
 
 RUN python -m venv /opt/venv && \
-    /opt/venv/bin/pip install --no-cache-dir --upgrade pip
+    /opt/venv/bin/pip install --index-url=https://pypi.tuna.tsinghua.edu.cn/simple --no-cache-dir --upgrade pip
 ENV VIRTUAL_ENV=/opt/venv
 ENV PATH="$VIRTUAL_ENV/bin:/usr/local/bin:/usr/local/sbin:/usr/bin:/usr/sbin:/bin:/sbin"
 
 # 复制兼容入口和精确锁文件并安装 Python 依赖
 COPY requirements.txt requirements.lock ./
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --index-url=https://pypi.tuna.tsinghua.edu.cn/simple --no-cache-dir -r requirements.txt
 
 # 复制项目文件（排除 frontend 目录）
 COPY . .
@@ -98,7 +100,7 @@ RUN python -m playwright install --with-deps chromium && \
     printf '%s\n' \
       '#!/usr/bin/env sh' \
       'set -e' \
-      'chrome="$(find /ms-playwright -path "*/chrome-linux/chrome" -type f | head -n 1)"' \
+      'chrome="$(find /ms-playwright -path "*/chrome-linux*/chrome" -type f | head -n 1)"' \
       'if [ -z "$chrome" ]; then' \
       '  echo "Playwright Chromium executable not found" >&2' \
       '  exit 1' \

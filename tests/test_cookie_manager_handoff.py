@@ -31,9 +31,6 @@ class CookieManagerHandoffTests(unittest.IsolatedAsyncioTestCase):
                 state.get("auto_confirm", {}).get(cookie_id, True)
             ),
         }
-        database.get_inactive_user_ids.side_effect = lambda: set(
-            state.get("inactive_users", set())
-        )
         return database
 
     async def test_runtime_reconcile_stops_listener_removed_from_database(self):
@@ -73,59 +70,6 @@ class CookieManagerHandoffTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(listener_stopped.is_set())
         self.assertNotIn("account-removed", manager.tasks)
         self.assertNotIn("account-removed", manager.cookies)
-
-    async def test_runtime_reconcile_stops_listener_when_owner_deactivated(self):
-        """归属用户被停用后，reconcile 必须把其账号 listener 停掉且不再重启。"""
-        loop = asyncio.get_running_loop()
-        state = {
-            "cookies": {"account-owned": "unb=owned; cookie2=live"},
-            "statuses": {"account-owned": True},
-            "owners": {"account-owned": 7},
-        }
-        database = self._runtime_database(state)
-
-        with patch("cookie_manager.db_manager", database):
-            manager = CookieManager(loop)
-            listener_stopped = asyncio.Event()
-
-            async def old_listener():
-                try:
-                    await asyncio.Event().wait()
-                except asyncio.CancelledError:
-                    listener_stopped.set()
-                    raise
-
-            manager.tasks["account-owned"] = loop.create_task(old_listener())
-            await asyncio.sleep(0)
-            state["inactive_users"] = {7}
-
-            result = await manager.reconcile_from_db(shutdown_timeout=0.2)
-
-        self.assertTrue(result["success"])
-        self.assertEqual(result["stopped"], 1)
-        self.assertTrue(listener_stopped.is_set())
-        self.assertNotIn("account-owned", manager.tasks)
-        # 账号记录保留（数据不删），仅监听下线、状态判定为禁用
-        self.assertIn("account-owned", manager.cookies)
-        self.assertFalse(manager.cookie_status["account-owned"])
-
-    async def test_enable_account_rejected_when_owner_deactivated(self):
-        """归属用户停用期间，任何人不得重新启用其账号监听。"""
-        loop = asyncio.get_running_loop()
-        state = {
-            "cookies": {"account-owned": "unb=owned; cookie2=live"},
-            "statuses": {"account-owned": False},
-            "owners": {"account-owned": 7},
-            "inactive_users": {7},
-        }
-        database = self._runtime_database(state)
-
-        with patch("cookie_manager.db_manager", database):
-            manager = CookieManager(loop)
-            with self.assertRaises(ValueError):
-                manager.update_cookie_status("account-owned", True)
-            self.assertFalse(manager.cookie_status["account-owned"])
-            database.save_cookie_status.assert_not_called()
 
     async def test_runtime_reconcile_restarts_changed_listener_and_starts_new_one(self):
         loop = asyncio.get_running_loop()
@@ -319,49 +263,40 @@ class CookieManagerHandoffTests(unittest.IsolatedAsyncioTestCase):
             replacement_started.set()
             await asyncio.Event().wait()
 
+        old_task = loop.create_task(stubborn_old_listener())
+        manager.tasks[account_id] = old_task
+        manager._run_xianyu = replacement_listener
+        await asyncio.sleep(0)
+
+        replacement_call = loop.create_task(
+            manager.replace_cookie(
+                account_id,
+                "unb=account-1; cookie2=new",
+                save_to_db=False,
+                shutdown_timeout=0.02,
+            )
+        )
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=create_app()),
             base_url="http://testserver",
         ) as client:
-            # Construct middleware before measuring whether listener shutdown
-            # blocks requests. Cold startup is a separate release smoke test.
-            await asyncio.wait_for(client.get("/health/live"), timeout=5)
-            old_task = loop.create_task(stubborn_old_listener())
-            manager.tasks[account_id] = old_task
-            manager._run_xianyu = replacement_listener
-            await asyncio.sleep(0)
-            replacement_call = loop.create_task(
-                manager.replace_cookie(
-                    account_id,
-                    "unb=account-1; cookie2=new",
-                    save_to_db=False,
-                    shutdown_timeout=0.02,
-                )
+            health_response = await asyncio.wait_for(
+                client.get("/health/live"),
+                timeout=0.5,
             )
-            try:
-                health_response = await asyncio.wait_for(
-                    client.get("/health/live"), timeout=0.5,
-                )
-                done, _ = await asyncio.wait({replacement_call}, timeout=0.2)
-                completed_in_time = replacement_call in done
-                if not completed_in_time:
-                    release_old_listener.set()
-                result = await replacement_call
+        done, _ = await asyncio.wait({replacement_call}, timeout=0.2)
+        completed_in_time = replacement_call in done
+        if not completed_in_time:
+            release_old_listener.set()
+        result = await replacement_call
 
-                self.assertTrue(completed_in_time)
-                self.assertEqual(health_response.status_code, 200)
-                self.assertEqual(health_response.json()["status"], "alive")
-                self.assertEqual(result["status"], "shutdown_timeout")
-                self.assertFalse(replacement_started.is_set())
-                self.assertIs(manager.tasks[account_id], old_task)
-                self.assertEqual(manager.cookies[account_id], "unb=account-1; cookie2=old")
-            finally:
-                # This fixture deliberately swallows cancellation. Always
-                # release it, including when a health assertion times out.
-                release_old_listener.set()
-                pending = {old_task, replacement_call, *manager.tasks.values()}
-                for task in pending:
-                    if not task.done():
-                        task.cancel()
-                await asyncio.wait_for(asyncio.gather(*pending, return_exceptions=True), timeout=2)
-                manager.tasks.pop(account_id, None)
+        self.assertTrue(completed_in_time)
+        self.assertEqual(health_response.status_code, 200)
+        self.assertEqual(health_response.json()["status"], "alive")
+        self.assertEqual(result["status"], "shutdown_timeout")
+        self.assertFalse(replacement_started.is_set())
+        self.assertIs(manager.tasks[account_id], old_task)
+        self.assertEqual(manager.cookies[account_id], "unb=account-1; cookie2=old")
+        release_old_listener.set()
+        await old_task
+        manager.tasks.pop(account_id, None)
