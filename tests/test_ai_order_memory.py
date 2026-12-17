@@ -120,7 +120,9 @@ class AIOrderMemoryTests(unittest.TestCase):
         self.assertNotIn("history-b", text)
         self.assertNotIn("draft-a", text)
 
-    def test_current_question_removed_from_history_everywhere(self):
+    def test_current_question_removed_from_history_tail_only(self):
+        # 当前问题只去掉尾部本轮那一条（空白差异视为同一条），不会在历史里重复出现；
+        # 更早的同字提问有各自的上下文，保留。
         context = [
             {"role": "buyer", "content": "same question"},
             {"role": "assistant", "content": "older answer"},
@@ -129,7 +131,24 @@ class AIOrderMemoryTests(unittest.TestCase):
 
         result = self.engine._drop_current_message_from_context(context, "same question")
 
-        self.assertEqual(result, [{"role": "assistant", "content": "older answer"}])
+        self.assertEqual(
+            result,
+            [
+                {"role": "buyer", "content": "same question"},
+                {"role": "assistant", "content": "older answer"},
+            ],
+        )
+        self.assertEqual(context[-1]["content"], "  same   question  ")
+
+    def test_current_question_kept_when_tail_is_not_buyer(self):
+        context = [
+            {"role": "buyer", "content": "same question"},
+            {"role": "assistant", "content": "same question"},
+        ]
+
+        result = self.engine._drop_current_message_from_context(context, "same question")
+
+        self.assertEqual(result, context)
 
     def test_recent_limit_restores_stable_chronological_order(self):
         for index in range(3):
@@ -257,7 +276,7 @@ class AIOrderMemoryAsyncTests(unittest.IsolatedAsyncioTestCase):
         live.myid = "seller-1"
         return live
 
-    async def test_formal_call_shape_does_not_include_order_scope(self):
+    async def _formal_call_kwargs(self, **extra):
         live = self._live()
         generate = AsyncMock(return_value="legacy reply")
         with (
@@ -270,12 +289,25 @@ class AIOrderMemoryAsyncTests(unittest.IsolatedAsyncioTestCase):
             ),
         ):
             reply = await live.get_ai_reply(
-                "buyer", "buyer-1", "question", "item-1", "chat-1",
-                order_id="order-a", order_scope="exact",
+                "buyer", "buyer-1", "question", "item-1", "chat-1", **extra,
             )
 
         self.assertEqual(reply, "legacy reply")
-        kwargs = generate.await_args.kwargs
+        return generate.await_args.kwargs
+
+    async def test_formal_call_forwards_order_scope_with_buyer_for_verification(self):
+        # 订单作用域交给引擎，引擎按 user_id 复核订单归属（见 resolve_order_scope），
+        # 正式调用不进影子模式。
+        kwargs = await self._formal_call_kwargs(order_id="order-a", order_scope="exact")
+
+        self.assertEqual(kwargs["order_id"], "order-a")
+        self.assertEqual(kwargs["order_scope"], "exact")
+        self.assertEqual(kwargs["user_id"], "buyer-1")
+        self.assertNotIn("shadow", kwargs)
+
+    async def test_formal_call_without_order_keeps_legacy_shape(self):
+        kwargs = await self._formal_call_kwargs()
+
         self.assertNotIn("order_id", kwargs)
         self.assertNotIn("order_scope", kwargs)
         self.assertNotIn("shadow", kwargs)

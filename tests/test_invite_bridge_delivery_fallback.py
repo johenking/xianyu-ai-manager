@@ -110,7 +110,9 @@ def test_confirm_unknown_failure_falls_back_to_freeshipping(monkeypatch, bridge_
 
         async def auto_confirm(self, order_id, item_id):
             self.__class__.calls += 1
-            return {"success": False, "category": "unknown_failure", "error": "订单类型不匹配"}
+            if self.__class__.calls == 1:
+                return {"success": False, "category": "unknown_failure", "error": "订单类型不匹配"}
+            return {"success": True}
 
     class _Freeship:
         calls = 0
@@ -127,10 +129,61 @@ def test_confirm_unknown_failure_falls_back_to_freeshipping(monkeypatch, bridge_
 
     body = _post_mark_fulfilled("fulfillment-fallback-1").json()
     assert body["state"] == "succeeded"
-    assert body["deliveryMode"] == "free_shipping"
-    assert _Confirm.calls == 1
+    # 免拼只是成团：补免拼后必须重试真发货成功才算履约
+    assert body["deliveryMode"] == "free_shipping_then_status_only"
+    assert _Confirm.calls == 2
     assert _Freeship.calls == 1
     assert order["order_status"] == "shipped"
+
+
+def test_confirm_unknown_failure_stays_failed_when_retry_after_freeshipping_fails(
+    monkeypatch, bridge_database
+):
+    _setup_env(monkeypatch)
+    order = {
+        "order_id": "order-1",
+        "cookie_id": "account-1",
+        "item_id": "item-1",
+        "buyer_id": "buyer-1",
+        "chat_id": "chat-1",
+        "order_status": "pending_ship",
+        "system_shipped": 0,
+    }
+    _bind_order(order)
+    monkeypatch.setattr(
+        XianyuAutoAsync.XianyuLive, "get_instance", staticmethod(lambda _c: None)
+    )
+
+    class _Confirm:
+        calls = 0
+
+        def __init__(self, *_args):
+            pass
+
+        async def auto_confirm(self, order_id, item_id):
+            self.__class__.calls += 1
+            return {"success": False, "category": "unknown_failure", "error": "订单类型不匹配"}
+
+    class _Freeship:
+        calls = 0
+
+        def __init__(self, *_args):
+            pass
+
+        async def auto_freeshipping(self, order_id, item_id, buyer_id):
+            self.__class__.calls += 1
+            return {"success": True}
+
+    monkeypatch.setattr(secure_confirm_decrypted, "SecureConfirm", _Confirm)
+    monkeypatch.setattr(secure_freeshipping_decrypted, "SecureFreeshipping", _Freeship)
+
+    body = _post_mark_fulfilled("fulfillment-fallback-2").json()
+    # 成团成功但真发货仍失败：不能当作已履约
+    assert body["state"] == "failed"
+    assert _Confirm.calls == 2
+    assert _Freeship.calls == 1
+    assert order["order_status"] == "pending_ship"
+    assert order["system_shipped"] == 0
 
 
 def test_freeshipping_unknown_failure_falls_back_to_confirm(monkeypatch, bridge_database):

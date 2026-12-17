@@ -1,5 +1,6 @@
 """发货前付款核验的平台压力护栏测试。"""
 
+from datetime import datetime
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -215,7 +216,8 @@ def _order_page(pages, order_prefix):
                             "orderId": f"{order_prefix}-{index}",
                             "itemId": f"item-{index}",
                             "orderStatus": "等待卖家发货",
-                            "createTime": "2026-08-12 10:00:00",
+                            # 用当前时间，避免写死日期随时间滑出订单回溯窗口
+                            "createTime": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                         },
                         "buyerInfoVO": {"buyerId": f"buyer-{index}"},
                         "priceVO": {"totalPrice": "¥10.00", "buyNum": "1"},

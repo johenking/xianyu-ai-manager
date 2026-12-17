@@ -14,11 +14,16 @@ from utils.outbound_http import (
 
 
 class _FakeContent:
-    def __init__(self, body: bytes):
-        self.body = body
+    """模拟 aiohttp StreamReader：正文按小块分多次到达，生产代码需累加到 EOF。"""
 
-    async def read(self, limit: int) -> bytes:
-        return self.body[:limit]
+    def __init__(self, body: bytes, *, arrival_chunk_bytes: int = 2):
+        self.body = body
+        self.arrival_chunk_bytes = arrival_chunk_bytes
+
+    async def iter_chunked(self, n: int):
+        step = max(1, min(n, self.arrival_chunk_bytes))
+        for start in range(0, len(self.body), step):
+            yield self.body[start : start + step]
 
 
 class _FakeResponse:

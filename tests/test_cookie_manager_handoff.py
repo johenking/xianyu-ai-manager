@@ -22,6 +22,10 @@ class CookieManagerHandoffTests(unittest.IsolatedAsyncioTestCase):
         database.get_all_cookie_status.side_effect = lambda: dict(
             state.get("statuses", {})
         )
+        # 生产快照会把停用用户名下的账号按禁用处理；默认无停用用户
+        database.get_inactive_user_ids.side_effect = lambda: set(
+            state.get("inactive_users", ())
+        )
         database.get_auto_confirm.side_effect = lambda cookie_id: bool(
             state.get("auto_confirm", {}).get(cookie_id, True)
         )

@@ -90,10 +90,23 @@ class AIImageRequestTests(unittest.TestCase):
         self.engine = AIReplyEngine()
         self.settings = {
             'provider_type': 'openai_compatible',
-            'model_name': 'vision-model',
+            'model_name': 'text-model',
+            'vision_model': 'vision-model',
             'base_url': 'https://relay.example.test/v1',
             'api_key': 'test-key',
         }
+
+    def test_missing_vision_model_rejects_before_download(self):
+        settings = {key: value for key, value in self.settings.items() if key != 'vision_model'}
+        with (
+            patch('ai_reply_engine.request_public_http_sync') as request_mock,
+            self.assertRaisesRegex(ValueError, 'no vision model'),
+        ):
+            self.engine._prepare_image_parts(
+                settings,
+                [ImageReference('https://gw.alicdn.com/test/image.png')],
+            )
+        request_mock.assert_not_called()
 
     def test_cdn_image_is_verified_and_embedded(self):
         response = PublicHTTPResponse(
